@@ -37,7 +37,9 @@ jobs:
           flags=(--prerelease=false)
           if [[ "$version" == *-* ]]; then flags=(--prerelease --latest=false); fi
           if draft=$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft); then
-            [[ "$draft" == true ]] || { echo 'Refusing to rebuild a public release'; exit 1; }
+            # (a release made on GitHub's site is public at once, still without files: this run brings them)
+            files=$(gh release view "$GITHUB_REF_NAME" --json assets --jq '.assets | length')
+            [[ "$draft" == true || "$files" == 0 ]] || { echo 'Refusing to rebuild a public release'; exit 1; }
           else
             gh release create "$GITHUB_REF_NAME" --verify-tag --draft \
               --title "$TITLE $version" --generate-notes "${flags[@]}"

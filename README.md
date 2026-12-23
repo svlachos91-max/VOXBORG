@@ -71,7 +71,7 @@ git clone --recursive https://github.com/svlachos91-max/VOXBORG.git && cd VOXBOR
 ./build.sh --rfm1 --release 0.7.0      # app/build/voxborg-0.7.0.rfm1 (needs Emscripten)
 ```
 
-`build.sh` applies `patches/fm1-base-voxborg.patch` to `base/` once: the microphone input for RemoteFM1. Pushing a tag such as `v0.7.0` makes GitHub build, test, sign and publish the release. Package identity: `FM-1_869` followed by the version (0.7.0 is `FM-1_869000700`).
+`build.sh` applies `patches/fm1-base-voxborg.patch` to `base/` once: the microphone input for RemoteFM1. A new release on GitHub with a tag such as `v0.7.0` makes it build, test, sign and publish the release. Package identity: `FM-1_869` followed by the version (0.7.0 is `FM-1_869000700`).
 
 ## Licence
 
