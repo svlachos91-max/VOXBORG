@@ -154,6 +154,7 @@ static struct {
     uint32_t midi_in_count;
 
     uint32_t last_frame_ms;
+    uint32_t last_draw_ms;
     int32_t last_reharm_ok;
 } ui;
 
@@ -1717,7 +1718,12 @@ void app_frame(void)
     for (i = 0u; i < CDSP_VOICES; i++)
         telem_copy[i] = dsp.telem[i];
     mgfx_step(&mgfx, telem_copy, dt);
-    draw_frame(now);
+    /* The keys, the springs and the lights run at every pass; the picture at 30 a second is smooth, and drawing it is
+     * most of the work (and, with RemoteFM1, most of what goes over the cable to the FM-1). */
+    if (now - ui.last_draw_ms >= 32u) {
+        ui.last_draw_ms = now;
+        draw_frame(now);
+    }
 }
 
 /* -------------------------------------------------- host simulator checks --- */
