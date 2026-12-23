@@ -21,6 +21,8 @@ By Stéphane Vlachos (M00NΔ@RK). VOXBORG is a modified version of [CHOIR-1](htt
 
 **On an FM-1:** download `voxborg-X.Y.Z.fwsc` from the [releases](../../releases) and install it with an FM-1 package installer.
 
+Version 0.7.0 was tested on a real FM-1: installed over RemoteFM1, played, saved, and replaced by RemoteFM1 again.
+
 > **Back up first.** VOXBORG does not read projects, voices or samples of other firmwares, and it writes its own data (settings, the loop and its voice) in the flash area where they keep theirs. Saving a loop can overwrite them.
 
 On an FM-1 the vocoder listens to what the computer plays to it over USB. Use headphones with a microphone, or it hears the choir itself.
