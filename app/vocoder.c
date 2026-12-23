@@ -55,7 +55,8 @@ void voc_init(voc_t *v)
         v->sy[b] = v->an[b];
         for (k = 0u; k < 2u; k++)
             v->sa[b][k].s1 = v->sa[b][k].s2 = v->ss[b][k].s1 = v->ss[b][k].s2 = 0.0f;
-        v->env[b] = v->tgt[b] = 0.0f;
+        v->env[b] = v->tgt[b] = v->raw[b] = 0.0f;
+        v->floor[b] = 0.002f;
         /* A sawtooth falls 6 dB an octave: lift its bands back, so consonants cut through. */
         v->tilt[b] = 0.55f + f * (1.0f / 900.0f);
         if (v->tilt[b] > 4.2f) v->tilt[b] = 4.2f;
@@ -63,6 +64,11 @@ void voc_init(voc_t *v)
     v->shift = 0;
     v->pre = v->rms = v->hiss = v->level = v->talk_ph = 0.0f;
     v->agc = 4.0f;
+    v->room = 0.002f;
+    v->hush = 0.0f;
+    v->gate = 0.0f;
+    v->hold = 0u;
+    v->lim = 1.0f;
     v->talk_n = 0u;
     v->rng = 0x1234567u;
     v->play = 0u;
@@ -70,7 +76,7 @@ void voc_init(voc_t *v)
 
 /* Band levels are kept as 256 steps of a third of a decibel, 84 dB in all; 0 is silence. The robot's levels are
  * brought to the microphone's scale, so a recorded voice needs no note of where it came from. */
-#define MIC_GAIN 20.0f
+#define MIC_GAIN 27.0f
 #define ROBOT_GAIN 11.5f
 
 void voc_store(const voc_t *v, uint8_t *f)
@@ -165,21 +171,34 @@ void voc_process(voc_t *v, const float *car, const float *mod, float *out, uint3
     if (v->play)
         mod = 0;
     if (mod) {
-        /* Level the voice (a whisper far from the phone, a headset close up), but never pump up silence. */
+        /* Level the voice (a whisper far from the phone, a headset close up). The room's own noise is learnt in the
+         * pauses: it neither turns the level up nor opens the gate. */
+        float g0 = v->agc, dg;
+        int voice;
         for (i = 0u; i < n; i++)
             sum += mod[i] * mod[i];
         sum = fm_sqrtf(sum / (float)n);
-        v->rms += (sum - v->rms) * (sum > v->rms ? 0.02f : 0.0010f);
-        if (sum > 0.0025f) {
-            float g = 0.16f / fm_maxf(v->rms, 0.006f);
-            v->agc += (fm_minf(g, 20.0f) - v->agc) * (g < v->agc ? 0.04f : 0.004f);
+        v->rms += (sum - v->rms) * (sum > v->rms ? 0.10f : 0.0012f);
+        v->hush += (sum - v->hush) * 0.03f;                 /* about 25 ms: what the floor follows */
+        v->room += (v->hush - v->room) * (v->hush < v->room ? 0.02f : v->hold ? 0.00003f : 0.0006f);    /* (a long
+                                                             * sung note is not the room) */
+        v->room = fm_clampf(v->room, 0.0002f, 0.03f);
+        voice = v->hush > 1.75f * v->room + 0.0010f;
+        if (voice) {
+            float g = fm_minf(0.16f / fm_maxf(v->rms, 0.004f), 24.0f);
+            v->agc += (g - v->agc) * (g < v->agc ? 0.20f : 0.006f);
+            v->hold = 8000u;                                /* 180 ms: word ends */
+        } else {
+            v->hold = v->hold > n ? v->hold - n : 0u;
         }
+        v->gate += ((v->hold ? 1.0f : 0.0f) - v->gate) * (v->hold ? 0.18f : 0.012f);
+        dg = (v->agc - g0) / (float)n;
         for (i = 0u; i < n; i++) {
-            float x = mod[i] * v->agc * drive;
+            float x = mod[i] * (g0 + dg * (float)(i + 1u)) * drive;
             m[i] = x - 0.72f * v->pre;  /* pre-emphasis */
             v->pre = x;
         }
-        sum = fm_clampf((sum * v->agc * drive - 0.02f) * 5.0f, 0.0f, 1.0f);
+        sum = fm_clampf((sum * v->agc * drive - 0.02f) * 5.0f, 0.0f, 1.0f) * v->gate;
         v->level += (sum - v->level) * (sum > v->level ? 0.10f : 0.03f);
     } else if (!v->play) {
         robot(v, n, rate);
@@ -195,12 +214,20 @@ void voc_process(voc_t *v, const float *car, const float *mod, float *out, uint3
         if (mod) {
             const voc_coef_t *an = &v->an[b];
             voc_st_t *p0 = &v->sa[b][0], *p1 = &v->sa[b][1];
-            float up = 0.012f + 0.0015f * (float)b, dn = 0.0009f + 0.00012f * (float)b;
+            float up = 0.012f + 0.0015f * (float)b, dn = 0.0011f + 0.00016f * (float)b;
+            float r = v->raw[b], fl = v->floor[b] * v->agc, k, want;
+            /* follow the band, take the room's share out, then smooth: a band must not buzz at the speaker's pitch */
+            k = fm_clampf((r - 1.5f * fl) / (r + 1e-6f) * 1.35f, 0.0f, 1.0f) * v->gate;
             for (i = 0u; i < n; i++) {
                 float x = bp(an, p1, bp(an, p0, m[i])), a = x < 0.0f ? -x : x;
-                e += (a - e) * (a > e ? up : dn);
+                r += (a - r) * (a > r ? up : dn);
+                want = r * k;
+                e += (want - e) * 0.010f;
                 out[i] += bp(sy, q1, bp(sy, q0, car[i] * cz + noise[i] * nz)) * e * g;
             }
+            v->raw[b] = fm_flush(r);
+            r /= fm_maxf(v->agc, 0.1f);
+            v->floor[b] += (r - v->floor[b]) * (r < v->floor[b] ? 0.02f : v->hold ? 0.00002f : 0.004f);
             if (b >= HISS_BAND) hi += e; else lo += e;
         } else {
             float t = v->play ? v->tgt[b] : v->tgt[b] * drive, c = v->play ? 0.009f : 0.006f;
@@ -220,6 +247,20 @@ void voc_process(voc_t *v, const float *car, const float *mod, float *out, uint3
     }
     if (mod) {
         float h = fm_clampf((hi / (lo + hi) - 0.38f) * 4.0f, 0.0f, 1.0f);
-        v->hiss += (h - v->hiss) * 0.25f;
+        v->hiss += (h - v->hiss) * 0.08f;
+    }
+
+    /* Limiter: loud words stay clean instead of tearing in the output's soft clipper. */
+    {
+        float pk = 0.0f, l0 = v->lim, t, dl;
+        for (i = 0u; i < n; i++) {
+            float a = out[i] < 0.0f ? -out[i] : out[i];
+            if (a > pk) pk = a;
+        }
+        t = pk > 0.72f ? 0.72f / pk : 1.0f;
+        v->lim = t < l0 ? t : l0 + (t - l0) * 0.010f;
+        dl = (v->lim - l0) / (float)n;
+        for (i = 0u; i < n; i++)
+            out[i] *= t < l0 ? v->lim + (l0 - v->lim) * (i < 8u ? (float)(8u - i) * 0.125f : 0.0f) : l0 + dl * (float)i;
     }
 }

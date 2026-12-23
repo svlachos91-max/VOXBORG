@@ -20,7 +20,14 @@ typedef struct {
     float tilt[VOC_BANDS];
     int32_t shift;              /* semitones, of the filters in sy */
     float pre;                  /* pre-emphasis memory */
+    float raw[VOC_BANDS];       /* the input's bands before the noise is taken out; env: after */
+    float floor[VOC_BANDS];     /* the room's own noise in each band */
     float rms, agc;             /* input leveller */
+    float hush;
+    float room;                 /* the room's noise, all bands */
+    float gate;                 /* 0 nobody speaks .. 1 */
+    uint32_t hold;              /* samples the gate stays open after the voice */
+    float lim;                  /* output limiter's gain */
     float hiss;                 /* 0..1: how much of the input is s, sh, f.. */
     float level;                /* 0..1: how loud it speaks now (the mouths follow) */
     float talk_ph;              /* the robot's syllable */
