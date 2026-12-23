@@ -6,7 +6,8 @@ cd "$(dirname "$0")/.."
 mkdir -p tests/out
 
 ./build.sh --host
-./app/build/host/choir1_host tests/sim_all.txt tests/out
+./app/build/host/voxborg_host tests/sim_all.txt tests/out
+./app/build/host/voxborg_host tests/sim_seq.txt tests/out
 
 python3 - <<'EOF'
 from PIL import Image
@@ -26,9 +27,6 @@ sheet = Image.new("RGB", (cols * 240, rows * 240), (12, 12, 16))
 for i, im in enumerate(imgs):
     sheet.paste(im, ((i % cols) * 240, (i // cols) * 240))
 sheet.save("tests/out/sim_sheet.png")
-# Update docs/img/screen-singing.png with real simulator capture (with clean HUD badge)
-imgs[2].save("docs/img/screen-singing.png")
-print("Saved tests/out/sim_sheet.png and docs/img/screen-singing.png")
 EOF
 
 echo "=== HOST SIMULATOR TESTS OK ==="

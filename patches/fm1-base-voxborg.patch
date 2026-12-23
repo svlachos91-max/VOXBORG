@@ -1,0 +1,35 @@
+diff --git a/host/rfm1.c b/host/rfm1.c
+index c4ae0b3..d47a1b7 100644
+--- a/host/rfm1.c
++++ b/host/rfm1.c
+@@ -486,3 +486,7 @@ RF_EXPORT("rfm1_flash_dirty") int32_t rfm1_flash_dirty(void) { return (int32_t)r
+ RF_EXPORT("rfm1_flash_sync") int32_t rfm1_flash_sync(void) { return rf_flash_sync(); }
+ RF_EXPORT("rfm1_stats") void rfm1_stats(uint32_t *shed, uint32_t *cpu) { rf_stats(shed, cpu); }
+ RF_EXPORT("rfm1_ui_info") void rfm1_ui_info(char *buf, uint32_t n) { rf_ui_info(buf, n); }
++#ifdef APP_RFM1_AUDIO_IN                /* live audio input, "ain1" (FM1VST docs/VIRTUAL-CARTS.md 8; the app takes it) */
++RF_EXPORT("rfm1_audio_in") void rfm1_audio_in(const int16_t *lr, uint32_t frames) { app_audio_in(lr, frames); }
++RF_EXPORT("rfm1_audio_in_info") void rfm1_audio_in_info(uint32_t state, uint32_t latency) { app_audio_in_info(state, latency); }
++#endif
+diff --git a/tools/build.py b/tools/build.py
+index a8ea2a9..a17ac82 100755
+--- a/tools/build.py
++++ b/tools/build.py
+@@ -2440,7 +2440,7 @@ def build_rfm1():
+     app_name = next((m[1] for h in sorted(APP.glob("*.h"))
+                      for m in [re.search(r'^#define APP_NAME "([^"]*)"', h.read_text(errors="ignore"), re.M)] if m),
+                     CONF.get("name", NAME))
+-    rid = re.sub(r"[^a-z0-9_]", "_", NAME)[:31]
++    rid = CONF.get("rfm1_id") or re.sub(r"[^a-z0-9_]", "_", NAME)[:31]
+     version = VERSION or "dev+" + (head[:7] or "local")
+     url = CONF.get("repo") or re.sub(r"^git@github\.com:", "https://github.com/", git("remote", "get-url", "origin"))
+     url = re.sub(r"\.git$", "", url)
+@@ -2503,7 +2503,8 @@ def build_rfm1():
+     manifest = {"rfm1": 1, "abi": 6, "id": rid, "name": app_name, "version": version, "license": licence,
+                 "source_url": source_url, "authors": authors,
+                 "glue_url": f"https://github.com/charlesvestal/fm1-base/tree/{base_head}" if base_head else None,
+-                "built_by": f"fm1-base {base_head[:7]} tools/build.py --rfm1, emcc {emver}", "memory_mib": mem}
++                "built_by": f"fm1-base {base_head[:7]} tools/build.py --rfm1, emcc {emver}", "memory_mib": mem,
++                "wants": CONF.get("rfm1_wants")}
+     manifest = {k: v for k, v in manifest.items() if v}
+     import json
+     (out / "manifest.json").write_text(json.dumps(manifest, indent=1, ensure_ascii=False))

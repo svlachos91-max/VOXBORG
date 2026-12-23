@@ -130,6 +130,7 @@ void mgfx_init(mgfx_state_t *g)
     g->idle_time = 0.0f;
     g->layout = MGFX_LAYOUT_STAGE;
     g->palette = MGFX_PAL_STUDIO;
+    g->heads = MGFX_HEAD_FACES;
     for (i = 0u; i < MGFX_VOICES; i++) {
         g->m[i].open.pos = 0.02f;   g->m[i].open.vel = 0.0f;
         g->m[i].width.pos = 0.86f;  g->m[i].width.vel = 0.0f;
@@ -140,6 +141,9 @@ void mgfx_init(mgfx_state_t *g)
         g->m[i].vib = 0.0f;
         g->m[i].scale_cur = 1.0f;
         g->m[i].enabled = 1u;
+        g->m[i].kind = i < 2u ? CDSP_MAN : CDSP_WOMAN;
+        g->m[i].env = 0.0f;
+        g->m[i].lift = 0.0f;
     }
     mgfx_prepare_frame(g);
 }
@@ -148,6 +152,11 @@ void mgfx_set_style(mgfx_state_t *g, uint8_t layout, uint8_t palette)
 {
     g->layout = layout < MGFX_NLAYOUTS ? layout : 0u;
     g->palette = palette < MGFX_NPALS ? palette : 0u;
+}
+
+void mgfx_set_heads(mgfx_state_t *g, uint8_t heads)
+{
+    g->heads = heads < MGFX_NHEADS ? heads : 0u;
 }
 
 void mgfx_impulse(mgfx_state_t *g, uint32_t voice_mask, float strength)
@@ -241,6 +250,9 @@ void mgfx_step(mgfx_state_t *g, const cdsp_voice_telem_t telem[MGFX_VOICES], flo
 
         m->vib = t->vib_sig * active;
         m->enabled = t->enabled;
+        m->kind = t->kind < CDSP_NKINDS ? t->kind : 0u;
+        m->env += (env - m->env) * fm_minf(1.0f, dt * 14.0f);
+        m->lift += (active * pitch - m->lift) * fm_minf(1.0f, dt * 9.0f);
 
         float sc_tgt = t->enabled ? 1.0f : 0.86f;
         m->scale_cur += (sc_tgt - m->scale_cur) * (dt * 7.5f);
@@ -262,6 +274,20 @@ void mgfx_prepare_frame(mgfx_state_t *g)
         { 62.0f,  72.0f, 0.68f, 0.96f}, /* 2: Alto — top left */
         {178.0f,  72.0f, 0.68f, 1.00f}, /* 3: Soprano — top right */
     };
+    /* Whole heads: the middle of each face (cx, cy, scale, depth). */
+    static const float STAGE_FACE[4][4] = {
+        {120.0f,  56.0f, 0.60f, 0.86f},
+        {197.0f,  68.0f, 0.62f, 0.90f},
+        { 43.0f,  68.0f, 0.62f, 0.90f},
+        {120.0f, 158.0f, 0.98f, 1.00f},
+    };
+    static const float QUART_FACE[4][4] = {
+        { 62.0f, 178.0f, 0.74f, 0.96f},
+        {178.0f, 178.0f, 0.74f, 0.96f},
+        { 62.0f,  74.0f, 0.74f, 0.98f},
+        {178.0f,  74.0f, 0.74f, 1.00f},
+    };
+    const int whole = g->heads != MGFX_HEAD_LIPS;
     uint32_t i;
 
     for (i = 0u; i < MGFX_VOICES; i++) {
@@ -289,6 +315,35 @@ void mgfx_prepare_frame(mgfx_state_t *g)
 
         float rx = 38.0f * width * sc;
         if (rx < 10.0f) rx = 10.0f;
+
+        if (whole) {
+            float fs = anchor[2] * m->scale_cur;
+            const float *fa = (g->layout == MGFX_LAYOUT_QUARTET) ? QUART_FACE[i] : STAGE_FACE[i];
+            /* a blink every few seconds, each head in its own time */
+            float bt = g->idle_time * (0.23f + 0.031f * (float)i) + 0.37f * (float)i;
+            float ph = bt - fm_floorf(bt);
+            float blink = ph < 0.035f ? fm_fabsf(ph - 0.0175f) * 57.0f : 1.0f;
+            anchor = fa;
+            fs = fa[2] * m->scale_cur * (m->kind == CDSP_KID ? 0.86f : 1.0f);
+            p->fs = fs;
+            p->inv_fs = 1.0f / fs;
+            p->frx = m->kind == CDSP_KID ? 48.0f : m->kind == CDSP_MAN ? 47.0f : 44.0f;
+            p->fry = m->kind == CDSP_KID ? 54.0f : 60.0f;
+            p->fchin = (m->kind == CDSP_KID ? 50.0f : 58.0f) + 15.0f * open;
+            p->fcy = fa[1] + bob_y * 0.6f + (m->kind == CDSP_KID ? 7.0f * fa[2] : 0.0f);
+            p->eye = blink * (1.0f - 0.45f * open * m->env);
+            p->brow = 3.0f * m->lift + 3.0f * open;
+            p->jaw = open;
+            p->beat = m->env;
+            p->kind = m->kind;
+            cx = fa[0];
+            cy = p->fcy + (m->kind == CDSP_KID ? 24.0f : 27.0f) * fs;
+            sc = fs * (m->kind == CDSP_KID ? 0.60f : 0.66f);
+            rx = fm_maxf(7.0f, 38.0f * width * sc);
+            head_rx = 74.0f * fs;
+            head_ry = 80.0f * fs;
+            head_cy = p->fcy;
+        }
 
         /* Bounding box around full head with 2px feather margin. */
         int32_t x0 = (int32_t)fm_floorf(cx - head_rx - 2.5f);
@@ -422,6 +477,8 @@ static inline void blend_rgb(int32_t *r, int32_t *g, int32_t *b,
     *b = (*b * ia + sb * ai) >> 8;
 }
 
+#include "faces.inc"
+
 void mgfx_render_band(const mgfx_state_t *g, uint16_t *dst, int32_t band_y, int32_t band_h, int swap_be)
 {
     const mgfx_pal_t *pal = &PALS[g->palette < MGFX_NPALS ? g->palette : 0u];
@@ -472,23 +529,47 @@ void mgfx_render_band(const mgfx_state_t *g, uint16_t *dst, int32_t band_y, int3
         int32_t tg_off = SKIN_TINT[vi][1];
         int32_t tb_off = SKIN_TINT[vi][2];
         float aa_px = 1.35f;
+        /* Whose lips: a man's are close to his skin, a child's small and pink. */
+        mgfx_pal_t own = PALS[g->palette < MGFX_NPALS ? g->palette : 0u];
+        const mgfx_pal_t *pal = &own;
+        const int whole = g->heads != MGFX_HEAD_LIPS;
+        if (whole && p->kind != CDSP_WOMAN) {
+            int32_t w = p->kind == CDSP_MAN ? 150 : 90, q;
+            for (q = 0; q < 3; q++) {
+                own.lip_dk[q] = (uint8_t)((own.lip_dk[q] * (256 - w) + own.skin_sh[q] * w) >> 8);
+                own.lip_mid[q] = (uint8_t)((own.lip_mid[q] * (256 - w) + own.skin_mid[q] * w * 7 / 8) >> 8);
+                own.lip_hi[q] = (uint8_t)((own.lip_hi[q] * (256 - w) + own.skin_hi[q] * w * 7 / 8) >> 8);
+            }
+        }
 
         for (y = ry0; y < ry1; y++) {
             uint16_t *row = dst + (uint32_t)(y - band_y) * MGFX_W;
             float fy = (float)y;
             float hy = (fy - p->head_cy) * p->inv_hry;
             float hy2 = hy * hy;
-            if (hy2 >= 1.09f)
+            if (!whole && hy2 >= 1.09f)
                 continue;
 
             for (x = p->x0; x < p->x1; x++) {
                 float hx = ((float)x - (float)p->cx) * p->inv_hrx;
                 float r2 = hx * hx + hy2;
+                int32_t sr, sg, sb;
+                float head_alpha = 1.0f;
+                int mouth = 1;
+                if (whole) {
+                    head_alpha = g->heads == MGFX_HEAD_ROBOTS
+                                 ? robot_pixel(g, p, vi, (float)x, fy, &sr, &sg, &sb)
+                                 : face_pixel(g, pal, p, vi, (float)x, fy, &sr, &sg, &sb, &mouth);
+                    if (head_alpha <= 0.004f)
+                        continue;
+                    if (g->heads == MGFX_HEAD_ROBOTS)
+                        mouth = 0;
+                    goto features;
+                }
                 if (r2 >= 1.08f)
                     continue;
 
                 /* Soft anti-aliased head/pillow silhouette. */
-                float head_alpha = 1.0f;
                 if (r2 > 0.90f) {
                     head_alpha = clamp01((1.06f - r2) * 6.25f);
                     if (head_alpha <= 0.004f)
@@ -505,7 +586,6 @@ void mgfx_render_band(const mgfx_state_t *g, uint16_t *dst, int32_t band_y, int3
                 rim = rim * rim * rim * (0.35f + 0.45f * clamp01(-hy + 0.35f));
 
                 /* Smooth 3-stop skin shading: shadow -> mid -> highlight. */
-                int32_t sr, sg, sb;
                 if (ndl < 0.52f) {
                     float t = ndl * (1.0f / 0.52f);
                     sr = (int32_t)(pal->skin_sh[0] + (pal->skin_mid[0] - pal->skin_sh[0]) * t);
@@ -521,12 +601,13 @@ void mgfx_render_band(const mgfx_state_t *g, uint16_t *dst, int32_t band_y, int3
                 sg += tg_off + (int32_t)(spec_skin * 28.0f + rim * (float)pal->rim[1] * 0.42f);
                 sb += tb_off + (int32_t)(spec_skin * 24.0f + rim * (float)pal->rim[2] * 0.42f);
 
+            features:;
                 /* Evaluate mouth features for this column. */
                 int32_t idx = x - p->x0;
                 float nx = ((float)x - (float)p->cx) * p->inv_rx;
                 float u = fm_fabsf(nx);
 
-                if (u < 1.18f) {
+                if (mouth && u < 1.18f) {
                     float y_ot = p->y_out_top[idx];
                     float y_it = p->y_in_top[idx];
                     float y_ib = p->y_in_bot[idx];

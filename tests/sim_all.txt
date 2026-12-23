@@ -62,24 +62,32 @@ shot sim_hud_space.png
 key 12 up
 
 # 7. Hold / Drone test via PLAY button.
-tap PLAY
+press PLAY
+wait 700
+release PLAY
 wait 60
 expect hold 1
+expect seq 0
 key 7 down 100 50
 wait 200
 key 7 up
 wait 200
 expect gates 15
-tap PLAY
+press PLAY
+wait 700
+release PLAY
 wait 60
 expect hold 0
 expect gates 0
 
-# 8. Cycle active mouths via ARP short press (4 -> 3 -> 2 -> 1 -> 4).
+# 8. ARP opens who sings; one man less, one woman less.
 tap ARP
 wait 60
+expect page 7
+turn K1 -1
+wait 60
 expect mouths 3
-tap ARP
+turn K2 -1
 wait 60
 expect mouths 2
 

@@ -1,9 +1,15 @@
 {
-  "what": "A 4-voice vocal choir synth inspired by David Li's Adult Swim Choir. Play one key for evolving SATB harmonies with backing-voice lag, or switch to 4-voice Free Poly. Shape vowels and mouth stretch with knobs and key pressure while four shaded mouths sing.",
-  "author": "Alan Sapede",
-  "kinds": ["synth"],
-  "devices": ["m-vave-fm-1"],
+  "what": "A choir of men, women, children and robots. One key sings evolving four-part harmonies. Record a loop, pick who sings, and make the choir speak with a 16-band vocoder: your voice over USB, or a talking robot. Based on CHOIR-1 (David's choirs) by Alan Sapede.",
+  "displayname": "VOXBORG",
+  "author": "Stéphane Vlachos (M00NΔ@RK)",
+  "kinds": [
+    "synth"
+  ],
+  "devices": [
+    "m-vave-fm-1"
+  ],
+  "play": "https://svlachos91-max.github.io/VOXBORG/play/",
   "image": "docs/img/screen-singing.png",
   "color": "#F8B294",
-  "verify": "hub-73ce8bc3"
+  "sounds": "none"
 }

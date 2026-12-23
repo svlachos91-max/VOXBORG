@@ -1,87 +1,80 @@
-# CHOIR-1
+# VOXBORG
 
-A standalone firmware for the **M-VAVE FM-1** pocket synthesizer inspired by *Choir*, the interactive musical toy created by David Li (with audio by Christian Heinrichs) for Adult Swim.
+A singing and talking choir for the **M-VAVE FM-1**: men, women, children and robots. Play one key and four voices harmonize around it, record it as a loop, then make the choir speak with your own voice through a vocoder.
 
-Built clean-room in float-only C99 on top of [`charlesvestal/fm1-base`](https://github.com/charlesvestal/fm1-base) (MPL-2.0) / `felucca-bsp`. Supports both FM-1 flash revisions (`P25Q80H` `0x856014` and `UC25HQ80` `0xB36014`) and newer ST7789 display panels.
+![VOXBORG singing](docs/img/screen-singing.png)
 
-![CHOIR-1 singing](docs/img/screen-singing.png)
+By Stéphane Vlachos (M00NΔ@RK). VOXBORG is a modified version of [CHOIR-1](https://github.com/crystalin/fm1choirs) ("David's choirs") by **Alan Sapede**, itself inspired by *Choir* by David Li. The harmonizer, the voices and the presets are his; the additions are listed below. Unofficial, free, without warranty.
 
-**[Install directly in your browser on The Firmware Hub →](https://thefirmwarehub.com/firmware/davidschoirs/)** (Chrome/Edge over USB Web MIDI, no toolchain required)
+**[Play it in the browser](https://svlachos91-max.github.io/VOXBORG/play/)** (there the vocoder uses its robot voice; the microphone works in RemoteFM1).
 
-## Features
+## What it adds to CHOIR-1
 
-- **4-Voice Contextual Auto-Harmonizer (`app/harmonizer.c`):** Hold a melody note on the 27-key silicone keyboard and 3 SATB backing mouths wrap smooth, voice-led chords around it. Repeating a note evolves the progression using functional transition weights and history penalties. Six styles: `CHORALE`, `HAUNTED`, `LUSH 7`, `SACRED`, `CHROMA` (Neo-Riemannian mediant drifts), and `UNISON`, plus chromatic borrowed-chord fallback and optional Scale Lock.
-- **Free Poly Mode:** Toggle instantaneously (`SEL`) to play up to 4 independent voices directly across the SATB slots.
-- **Procedural Vocal Formant Engine (`app/choir_dsp.c`):** Differentiated Rosenberg/PolyBLEP glottal pulse with effort-driven spectral tilt, glottal-modulated aspiration noise, 4 parallel Cytomic TPT SVF formant resonators (`MM ↔ OO ↔ OH ↔ AH ↔ EH ↔ EE`) with pitch-adaptive `F1` tracking (*aggiustamento*), staggered backing-voice lag, delayed vibrato, organic pitch drift/shimmer, stereo ensemble chorus, and a modulated 4-channel Hadamard FDN hall reverb.
-- **Elastic Animated Mouths (`app/mouth_gfx.c`):** Four procedural 240×240 RGB565 shaded floating heads with cupid's bow lips, glossy lower-lip specular sheen, curved ivory teeth, shaded tongue, and underdamped spring-damper physics. Two layouts (`STAGE`, `QUARTET`) and four palettes (`STUDIO`, `VELVET`, `NOIR`, `PASTEL`).
-- **Stock Key Touch Expressivity:** Uses `fm1-base`'s `APP_TOUCH` sensing—keys `F3–C5` report velocity and continuous aftertouch pressure (stretching the mouths open, morphing vowels, deepening vibrato, or scooping pitch); top-row keys `C#5–G5` report contact velocity.
-- **Harmony Key LEDs:** Lead key lights bright; auto-harmonized chord tones glow dim across the keyboard.
+- **Sequencer:** records what the four mouths sing (chords, velocity, pressure) and up to a minute of what the vocoder says, then loops it. Tempo, quantize that never changes the take, loop or one-shot, metronome with a one-bar count-in.
+- **Who sings:** men, women and children in any mix of up to four mouths, with 1 to 4 singers behind each mouth.
+- **16-band vocoder:** the held chord, or the loop, speaks with your voice. Without an input, a talking robot takes over in time with the track.
+- **New heads:** men, women and children, or robots; the original floating lips are still there.
+
+## Install
+
+**In [RemoteFM1](https://remotefm1.com)** (browser, iPhone, iPad, Android, Mac): download `voxborg-X.Y.Z.rfm1` from the [releases](../../releases) and open it in the player. Turn on "Audio input" to use the vocoder with your microphone.
+
+**On an FM-1:** download `voxborg-X.Y.Z.fwsc` from the [releases](../../releases) and install it with an FM-1 package installer.
+
+> **Back up first.** VOXBORG does not read projects, voices or samples of other firmwares, and it writes its own data (settings, the loop and its voice) in the flash area where they keep theirs. Saving a loop can overwrite them.
+
+On an FM-1 the vocoder listens to what the computer plays to it over USB. Use headphones with a microphone, or it hears the choir itself.
 
 ## Controls
 
-### Always-Active Encoders
-- **`PRESET`:** Cycle 8 factory/user presets (`ADULT SWIM`, `GLASS HALL`, `ELASTIC GHOST`, `SACRED STONE`, `FEVER DREAM`, `HUMMING ROOM`, `TINY CHERUBS`, `POLY QUARTET`)
-- **`ALGO`:** Morph **Vowel** (`OO → OH → AH → EH → EE`) with floating ruler overlay
-- **`SELECT`:** Switch **Harmony Style**
+| Button | What it does |
+|---|---|
+| `REC` | Record: starts at your first note, or after the count-in. Again: stop. Held 1 s: delete the track |
+| `PLAY` | End the take and loop it; stop; play. Held, track stopped: drone |
+| `SEQ` | With no note held: the Track page. With a note held: another chord |
+| `ARP` | Who sings. Held: next colours and layout |
+| `SEL` | Auto-choir or free four-voice poly. Held: scale lock |
+| `OCT-` `OCT+` | Octave |
+| `SAVE` | Save settings and track. Held 1.5 s: reset the preset |
 
-### Page Buttons (`K1–K4`, auto-hiding 2.6 s overlay)
+A key played over the loop takes the four mouths; the loop sings on when you let go. A deleted track is gone for good at the next `SAVE`.
 
-| Button | Page | K1 | K2 | K3 | K4 |
+`PRESET`: preset. `ALGO`: vowel. `SELECT`: harmony style. These always work, also while the loop plays.
+
+| Page | Button | K1 | K2 | K3 | K4 |
 |---|---|---|---|---|---|
-| `HOME` | Sing | Vowel | Open / Stretch | Glide | Breath |
-| `EDIT` | Harmony | Mode (`CHOIR`/`POLY`) | Key (`C..B`) | Style | Motion |
-| `ENV` | Voice | Head Size | Attack | Release | Choir Lag |
-| `LFO` | Vibrato | Depth | Rate | Humanize | Vib Delay |
-| `FX` | Space | Reverb Mix | Size | Warmth | Width |
-| `GLO` | Touch | Pressure Target | Depth | Sensitivity | Velocity Depth |
+| Sing | `HOME` | Vowel | Open | Glide | Breath |
+| Harmony | `EDIT` | Mode | Key | Style | Motion |
+| Voice | `ENV` | Head size | Attack | Release | Lag |
+| **Choir** | `ARP`, or `ENV` again | Men | Women | Kids | Singers per mouth |
+| Vibrato | `LFO` | Depth | Rate | Humanize | Delay |
+| Space | `FX` | Reverb | Size | Warmth | Width |
+| **Vocoder** | `FX` again | Mix | Mic or robot | Level | Formant shift |
+| Touch | `GLO` | Pressure target | Depth | Sensitivity | Velocity |
+| **Look** | `GLO` again | Heads | Colour | Layout | |
+| **Track** | `SEQ` | Tempo | Quantize | Loop | Click |
 
-### Action Buttons
-- **`OCT-` / `OCT+`:** Shift octave (`-2..+2`)
-- **`PLAY`:** Hold / Drone latch (green LED when active)
-- **`SEL`:** Tap = toggle Auto-Choir / Free Poly · Hold 0.6 s = toggle Scale Lock
-- **`SEQ`:** Re-harmonize the currently held melody note onto a fresh chord
-- **`ARP`:** Tap = cycle active mouths (`4→3→2→1→4`) · Hold 0.6 s = toggle layout (`STAGE`/`QUARTET`)
-- **`REC`:** Cycle stage palette (`STUDIO`, `VELVET`, `NOIR`, `PASTEL`)
-- **`SAVE`:** Tap = save to A/B flash · Hold 1.5 s = reset current preset to factory default
+**MIDI in** (USB, TRS): notes, pitch bend, aftertouch, CC1 vowel, CC2/CC11 open, CC5 glide, CC64 hold, CC71 breath, CC91 reverb. **MIDI out** (USB): the notes you play. The loop is not sent as MIDI.
 
-### MIDI
-- **In (USB & TRS):** Notes, Pitch Bend (±2 st), Channel/Poly Aftertouch, CC1 (Vowel), CC2/CC11 (Stretch/Open), CC5 (Glide), CC64 (Hold), CC71 (Breath), CC91 (Reverb Mix), CC120/123 (All Notes Off).
-- **Out (USB):** Played notes with velocity and polyphonic aftertouch (channel 1).
+## Build
 
-## Building & Testing (Linux x86-64 / WSL2)
+Linux x86-64 or WSL2:
 
 ```sh
-# 1. Fetch pinned JieLi pi32v2 toolchain + 3 AC79 SDK files into base/.toolchain/
+git clone --recursive https://github.com/svlachos91-max/VOXBORG.git && cd VOXBORG
 ./base/tools/setup_toolchain.sh --only jieli,ac79-sdk
-
-# 2. Run pure-C unit tests (-Werror -Wdouble-promotion) + render tests/out/choir_demo.wav
-./tests/run_unit.sh
-
-# 3. Run host simulator tests + capture 240x240 PNG screenshots
-./tests/run_sim.sh
-
-# 4. Build installable FM-1 firmware package (app/build/choir1.fwsc)
-./build.sh --no-ble
-
-# Optional: browser emulator (requires Emscripten emcc)
-./build.sh --web
+./tests/run_unit.sh                    # unit tests
+./tests/run_sim.sh                     # the whole app in the simulator (needs Pillow)
+./build.sh --no-ble --release 0.7.0    # app/build/voxborg-0.7.0.fwsc
+./build.sh --rfm1 --release 0.7.0      # app/build/voxborg-0.7.0.rfm1 (needs Emscripten)
 ```
 
-> **Package identity:** `FM-1_31` (release `0.1.0` → `FM-1_31000100`, 8 digits; verified free against The Firmware Hub catalog/reserved ranges and GitHub code search).
+`build.sh` applies `patches/fm1-base-voxborg.patch` to `base/` once: the microphone input for RemoteFM1. Pushing a tag such as `v0.7.0` makes GitHub build, test, sign and publish the release. Package identity: `FM-1_869` followed by the version (0.7.0 is `FM-1_869000700`).
 
-## Installing on an FM-1
+## Licence
 
-Back up your existing projects, voices, and samples first (requires stock V15 or a compatible custom bootloader). CHOIR-1 uses its own preset storage format and does not read projects, patches, or samples from stock or other custom firmwares.
+- VOXBORG and CHOIR-1 (`app/`, `tests/`, `build.sh`): **MIT**, see [LICENSE](LICENSE) and [CREDITS.md](CREDITS.md).
+- `base/` ([fm1-base](https://github.com/charlesvestal/fm1-base) by Charles Vestal, with felucca-bsp by Leo Kuroshita / Hügelton Instruments), the patch to it, and the browser player: **MPL-2.0**.
+- JieLi AC79 SDK boot files inside the `.fwsc`: **Apache-2.0**.
 
-- **One-click browser install (recommended):** Plug your FM-1 in over USB and install directly from **[The Firmware Hub](https://thefirmwarehub.com/firmware/davidschoirs/)** in Chrome or Edge.
-- **Command-line install:** Download `choir1-0.1.0.fwsc` from [Releases](https://github.com/crystalin/fm1choirs/releases) (or build it locally) and run:
-
-```sh
-python3 base/tools/fm1_install.py app/build/choir1.fwsc
-```
-
-## License
-
-- Application code (`app/`, `tests/`, `build.sh`): **MIT**
-- Platform submodule (`base/`): **MPL-2.0** (`charlesvestal/fm1-base` + `hugelton/felucca-bsp`)
-- Packaged JieLi AC79 SDK boot/config files (`uboot.boot`, `cfg_tool.bin`, `eq_cfg_hw.bin` inside `.fwsc`): **Apache-2.0**
+M-VAVE and FM-1 are trademarks of their owners; this project is not affiliated with them.

@@ -12,15 +12,19 @@ gcc $CFLAGS app/harmonizer.c tests/test_harmonizer.c -o tests/bin/test_harmonize
 ./tests/bin/test_harmonizer
 
 echo "=== choir_dsp ==="
-gcc $CFLAGS app/choir_dsp.c tests/test_dsp.c -lm -o tests/bin/test_dsp
+gcc $CFLAGS app/choir_dsp.c app/vocoder.c tests/test_dsp.c -lm -o tests/bin/test_dsp
 ./tests/bin/test_dsp
 
 echo "=== mouth_gfx ==="
 gcc $CFLAGS app/mouth_gfx.c tests/test_mouth.c -lm -o tests/bin/test_mouth
 ./tests/bin/test_mouth
 
+echo "=== seq ==="
+gcc $CFLAGS app/seq.c tests/test_seq.c -o tests/bin/test_seq
+./tests/bin/test_seq
+
 echo "=== render_demo ==="
-gcc $CFLAGS app/harmonizer.c app/choir_dsp.c tests/render_demo.c -o tests/bin/render_demo
+gcc $CFLAGS app/harmonizer.c app/choir_dsp.c app/vocoder.c tests/render_demo.c -o tests/bin/render_demo
 ./tests/bin/render_demo tests/out/choir_demo.wav
 
 echo "=== ALL UNIT TESTS OK ==="

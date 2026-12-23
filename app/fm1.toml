@@ -1,21 +1,24 @@
-# CHOIR-1 build configuration for fm1-base (base/tools/build.py)
-name = "CHOIR1"
-# Package identity (2-digit prefix -> 8-digit release ID FM-1_31XXYYZZ, passes Firmware Hub 3-8 digit check)
-id_prefix = "FM-1_31"
-usb_manufacturer = "CHOIR-1"
-usb_product = "CHOIR-1 FM-1"
-o2 = ["harmonizer.c", "choir_dsp.c", "mouth_gfx.c"]
+# VOXBORG build configuration for fm1-base (base/tools/build.py)
+name = "VOXBORG"
+# Package identity: 869 is VOX on a phone keypad; a release X.Y.Z answers FM-1_869XXYYZZ
+id_prefix = "FM-1_869"
+usb_manufacturer = "VOXBORG"
+usb_product = "VOXBORG FM-1"
+o2 = ["harmonizer.c", "choir_dsp.c", "mouth_gfx.c", "seq.c", "vocoder.c"]
 words = "words.tsv"
+authors = ["Stéphane Vlachos (M00NΔ@RK)", "Alan Sapede (CHOIR-1)"]
+credits = "a modified version of CHOIR-1 0.1.0 by Alan Sapede (MIT), https://github.com/crystalin/fm1choirs"
+rfm1_wants = ["ain1"]        # RemoteFM1 may give it the microphone (base patch: patches/fm1-base-voxborg.patch)
 ble = false
 companion = false
 
 # Firmware metadata (base/tools/firmware_json.py)
-author = "Alan Sapede"
+author = "Stéphane Vlachos (M00NΔ@RK)"
 licence = "MIT"
-tagline = "elastic 4-voice harmonizing choir inspired by David Li"
-description = "A standalone 4-voice procedural vocal synthesizer inspired by David Li's Adult Swim Choir. Play a single key for contextual SATB harmonies with natural backing-voice lag, switch to 4-voice Free Poly, shape vowels and mouth stretch with stock key pressure and knobs, and watch four shaded rubbery mouths sing on the 240x240 display."
-tags = ["synth", "chords", "ambient", "generative"]
-repo = "https://github.com/crystalin/fm1choirs"
-site = "https://github.com/crystalin/fm1choirs"
-install = "https://thefirmwarehub.com/firmware/davidschoirs/"
+tagline = "a choir of humans and robots, with a looper and a vocoder"
+description = "A singing and talking choir for the FM-1: men, women, children or robots. One key gives evolving four-part harmonies; a sequencer loops them with your voice, a 16-band vocoder makes them speak. Based on CHOIR-1 by Alan Sapede, inspired by David Li."
+tags = ["synth", "chords", "sequencer"]
+repo = "https://github.com/svlachos91-max/VOXBORG"
+site = "https://github.com/svlachos91-max/VOXBORG"
+install = "https://github.com/svlachos91-max/VOXBORG"
 screenshot = "docs/img/screen-singing.png"

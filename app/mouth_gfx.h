@@ -23,6 +23,13 @@ enum {
     MGFX_NPALS = 4
 };
 
+enum {
+    MGFX_HEAD_FACES = 0,  /* men, women and children */
+    MGFX_HEAD_ROBOTS = 1,
+    MGFX_HEAD_LIPS = 2,   /* the original floating lips */
+    MGFX_NHEADS = 3
+};
+
 typedef struct {
     float pos;
     float vel;
@@ -38,6 +45,9 @@ typedef struct {
     float vib;              /* current subtle vibrato lip tremor */
     float scale_cur;        /* active vs muted subtle size smooth */
     uint8_t enabled;
+    uint8_t kind;           /* CDSP_MAN .. */
+    float env;              /* how loud it sings, for eyes and brows */
+    float lift;             /* pitch, for the brows */
 } mgfx_mouth_t;
 
 /* Precomputed per-column curves for one mouth (valid for one frame across all strips). */
@@ -57,6 +67,15 @@ typedef struct {
     float depth;          /* 0.65..1.05 lighting/depth factor */
     float active_glow;    /* 0..1 */
     uint8_t enabled;
+    /* Faces and robots: a head of its own, in units of fs pixels around (cx, fcy) */
+    float fs, inv_fs, fcy;
+    float frx, fry;       /* half width, half height above the centre */
+    float fchin;          /* half height below it: the jaw drops */
+    float eye;            /* 0 closed .. 1 open */
+    float brow;           /* lift */
+    float jaw;            /* opening 0..1 */
+    float beat;           /* 0..1 how loud */
+    uint8_t kind;
     /* Indexed by (x - x0) for x in [x0, x1). */
     float y_out_top[MGFX_MAX_SPAN];
     float y_in_top[MGFX_MAX_SPAN];
@@ -73,10 +92,12 @@ typedef struct {
     float idle_time;
     uint8_t layout;
     uint8_t palette;
+    uint8_t heads;        /* MGFX_HEAD_* */
 } mgfx_state_t;
 
 void mgfx_init(mgfx_state_t *g);
 void mgfx_set_style(mgfx_state_t *g, uint8_t layout, uint8_t palette);
+void mgfx_set_heads(mgfx_state_t *g, uint8_t heads);
 
 /* Advance elastic spring-damper physics from live DSP telemetry. dt in seconds (clamped <= 0.033). */
 void mgfx_step(mgfx_state_t *g, const cdsp_voice_telem_t telem[MGFX_VOICES], float dt);

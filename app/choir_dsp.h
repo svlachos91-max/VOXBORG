@@ -3,9 +3,13 @@
  * Pure C99, float-only (uses fm1-base fastmath.h; zero double, zero libm, zero malloc). */
 #pragma once
 #include <stdint.h>
+#include "vocoder.h"
 
 #define CDSP_VOICES 4u
 #define CDSP_SR 44100.0f
+enum { CDSP_MAN = 0, CDSP_WOMAN = 1, CDSP_KID = 2, CDSP_NKINDS = 3 };
+#define CDSP_MAX_SIZE 4u   /* singers behind each mouth */
+#define CDSP_XTRA (2u * (CDSP_MAX_SIZE - 1u))
 #define CDSP_CTRL_DIV 32u /* control & filter coeff update interval in samples (~0.73 ms) */
 
 /* Delay buffer sizes (mutually prime FDN lengths + power-of-two chorus & diffusers). */
@@ -50,6 +54,13 @@ typedef struct {
     float rev_damp;   /* 0..1: high-frequency warmth/damping (higher = warmer/darker) */
     float width;      /* 0..1: ensemble doubling, chorus & stereo spread */
     float pitch_bend; /* -2..+2 semitones global bend */
+    uint8_t kind[CDSP_VOICES]; /* CDSP_MAN / WOMAN / KID singing each slot */
+    uint8_t size;     /* 1..CDSP_MAX_SIZE singers behind each mouth */
+    uint8_t voc_src;  /* VOC_SRC_* */
+    int8_t voc_shift; /* -12..+12 semitones of the vocoder's formants */
+    float voc_mix;    /* 0 = choir .. 1 = vocoder only */
+    float voc_drive;  /* 0..2 */
+    float voc_rate;   /* the talking robot's syllables a second */
 } cdsp_params_t;
 
 /* Per-voice real-time telemetry read by mouth_gfx (~60 Hz). */
@@ -61,6 +72,7 @@ typedef struct {
     float vib_sig;    /* -1..+1 current vibrato phase scaled by depth */
     uint8_t gated;    /* 1 if voice is currently held/latched */
     uint8_t enabled;  /* 1 if voice slot is enabled (1..4 mouth count) */
+    uint8_t kind;     /* CDSP_MAN .. */
 } cdsp_voice_telem_t;
 
 typedef struct {
@@ -95,6 +107,7 @@ typedef struct {
     float gate_smooth;
     float phase1;
     float phase2;
+    float xph[CDSP_XTRA];   /* the extra singers' */
     float tilt_lp;
     float chest_lp;
     float noise_hp;
@@ -124,6 +137,11 @@ typedef struct {
     float pan_l;
     float pan_r;
     float det_mix;
+    float xinc[CDSP_XTRA];
+    float xnorm;
+    float chest;
+    float lvl;
+    uint32_t nx;
 } cdsp_vctrl_t;
 
 typedef struct {
@@ -137,6 +155,10 @@ typedef struct {
     float s_vowel, s_stretch, s_breath, s_head;
     float s_rev_mix, s_width, s_bend;
     float gain_now;
+
+    voc_t voc;
+    float s_voc;            /* smoothed voc_mix */
+    const float *mod;       /* the next cdsp_render's speech, 0 = none */
 
     /* Noise RNG */
     uint32_t rng;
@@ -161,6 +183,8 @@ void cdsp_default_params(cdsp_params_t *p);
 void cdsp_init(cdsp_t *d, cdsp_pool_t *pool, uint32_t seed);
 void cdsp_panic(cdsp_t *d);
 void cdsp_set_params(cdsp_t *d, const cdsp_params_t *p);
+/* The speech for the next cdsp_render call's n frames (-1..1), or 0: the vocoder then uses its robot. */
+void cdsp_set_modulator(cdsp_t *d, const float *mono);
 
 /* Set target state for voice slot (0=Bass, 1=Tenor, 2=Alto, 3=Soprano).
  * use_lag: 1 in Auto-Choir mode for backing voices, 0 in Free Poly mode. */

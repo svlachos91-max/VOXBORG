@@ -14,6 +14,7 @@ tests/out/
 
 # Local Python / editor
 __pycache__/
+build/
 *.pyc
 .venv/
 .DS_Store

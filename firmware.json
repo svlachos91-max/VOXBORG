@@ -1,19 +1,20 @@
 {
   "schema": 1,
-  "id": "choir1",
-  "name": "CHOIR-1",
-  "author": "Alan Sapede",
+  "id": "voxborg",
+  "name": "VOXBORG",
+  "author": "Stéphane Vlachos (M00NΔ@RK)",
   "license": "MIT",
-  "tagline": "elastic 4-voice harmonizing choir inspired by David Li",
-  "description": "A standalone 4-voice procedural vocal synthesizer inspired by David Li's Adult Swim Choir. Play a single key for contextual SATB harmonies with natural backing-voice lag, switch to 4-voice Free Poly, shape vowels and mouth stretch with stock key pressure and knobs, and watch four shaded rubbery mouths sing on the 240x240 display.",
-  "tags": ["synth", "chords", "ambient", "generative"],
-  "install": "https://thefirmwarehub.com/firmware/davidschoirs/",
-  "site": "https://github.com/crystalin/fm1choirs",
-  "source": "https://github.com/crystalin/fm1choirs",
+  "tagline": "a choir of humans and robots, with a looper and a vocoder",
+  "description": "A singing and talking choir for the FM-1: men, women, children or robots. One key gives evolving four-part harmonies; a sequencer loops them with your voice, a 16-band vocoder makes them speak. Based on CHOIR-1 by Alan Sapede, inspired by David Li.",
+  "tags": ["synth", "chords", "sequencer"],
+  "install": "https://github.com/svlachos91-max/VOXBORG",
+  "site": "https://github.com/svlachos91-max/VOXBORG",
+  "source": "https://github.com/svlachos91-max/VOXBORG",
   "screenshot": "docs/img/screen-singing.png",
   "hardware": {
     "models": ["FM-1"],
     "flash": ["856014", "B36014"],
     "features": ["usb-audio-in", "usb-audio-out", "velocity", "pressure", "screen-reader"]
-  }
+  },
+  "credits": "a modified version of CHOIR-1 0.1.0 by Alan Sapede (MIT), https://github.com/crystalin/fm1choirs"
 }

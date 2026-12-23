@@ -223,6 +223,14 @@ void cdsp_default_params(cdsp_params_t *p)
     p->rev_damp = 0.56f;
     p->width = 0.55f;
     p->pitch_bend = 0.0f;
+    p->kind[0] = p->kind[1] = CDSP_MAN;
+    p->kind[2] = p->kind[3] = CDSP_WOMAN;
+    p->size = 1u;
+    p->voc_src = VOC_SRC_MIC;
+    p->voc_shift = 0;
+    p->voc_mix = 0.0f;
+    p->voc_drive = 1.0f;
+    p->voc_rate = 3.0f;
 }
 
 void cdsp_panic(cdsp_t *d)
@@ -313,6 +321,10 @@ void cdsp_init(cdsp_t *d, cdsp_pool_t *pool, uint32_t seed)
         v->gate_smooth = 0.0f;
         v->phase1 = (float)i * 0.23f;
         v->phase2 = (float)i * 0.37f + 0.19f;
+        for (k = 0u; k < CDSP_XTRA; k++) {
+            float ph = (float)(k + 1u) * 0.381966f + (float)i * 0.11f;
+            v->xph[k] = ph - (float)(int)ph;
+        }
         v->tilt_lp = 0.0f;
         v->chest_lp = 0.0f;
         v->noise_hp = 0.0f;
@@ -340,8 +352,13 @@ void cdsp_init(cdsp_t *d, cdsp_pool_t *pool, uint32_t seed)
         d->telem[i].enabled = 1u;
     }
 
+    voc_init(&d->voc);
+    d->s_voc = 0.0f;
+    d->mod = 0;
     cdsp_panic(d);
 }
+
+void cdsp_set_modulator(cdsp_t *d, const float *mono) { d->mod = mono; }
 
 void cdsp_set_params(cdsp_t *d, const cdsp_params_t *p)
 {
@@ -361,6 +378,17 @@ void cdsp_set_params(cdsp_t *d, const cdsp_params_t *p)
     d->p.rev_size = fm_clampf(p->rev_size, 0.0f, 1.0f);
     d->p.rev_damp = fm_clampf(p->rev_damp, 0.0f, 1.0f);
     d->p.width = fm_clampf(p->width, 0.0f, 1.0f);
+    {
+        uint32_t i;
+        for (i = 0u; i < CDSP_VOICES; i++)
+            d->p.kind[i] = p->kind[i] < CDSP_NKINDS ? p->kind[i] : 0u;
+    }
+    d->p.size = p->size < 1u ? 1u : p->size > CDSP_MAX_SIZE ? CDSP_MAX_SIZE : p->size;
+    d->p.voc_src = p->voc_src;
+    d->p.voc_shift = p->voc_shift < -12 ? -12 : p->voc_shift > 12 ? 12 : p->voc_shift;
+    d->p.voc_mix = fm_clampf(p->voc_mix, 0.0f, 1.0f);
+    d->p.voc_drive = fm_clampf(p->voc_drive, 0.0f, 2.0f);
+    d->p.voc_rate = fm_clampf(p->voc_rate, 0.5f, 16.0f);
     d->p.pitch_bend = fm_clampf(p->pitch_bend, -2.0f, 2.0f);
 }
 
@@ -435,12 +463,18 @@ void cdsp_set_voice_expr(cdsp_t *d, uint32_t slot, float vowel_mod, float stretc
 static void update_voice_formants(cdsp_t *d, uint32_t idx, float f0,
                                   float vowel_eff, float stretch_eff, int snap)
 {
-    const vowel_def_t *tbl = VOWEL_TBL[idx];
+    /* A man sings with the bass or tenor vowels, a woman with the alto or soprano ones; a child's vocal tract is
+     * about a fifth shorter than a woman's. With 2 men below 2 women this is the original quartet. */
+    static const float MAN_HEAD[CDSP_VOICES]   = {1.00f, 1.00f, 0.95f, 0.93f};
+    static const float WOMAN_HEAD[CDSP_VOICES] = {1.05f, 1.08f, 1.00f, 1.00f};
+    static const float KID_HEAD[CDSP_VOICES]   = {1.20f, 1.27f, 1.23f, 1.25f};
+    uint32_t kind = d->p.kind[idx];
+    const vowel_def_t *tbl = VOWEL_TBL[kind == CDSP_MAN ? (idx == 0u ? 0u : 1u) : kind == CDSP_WOMAN ? (idx == 3u ? 3u : 2u) : 3u];
     float pos = fm_clampf(vowel_eff, 0.0f, 1.0f) * 4.0f; /* 0..4 -> indices 1..5 */
     int i0 = (int)pos;
     float frac = pos - (float)i0;
     const vowel_def_t *va, *vb, *vm;
-    float head = d->s_head;
+    float head = d->s_head * (kind == CDSP_MAN ? MAN_HEAD[idx] : kind == CDSP_WOMAN ? WOMAN_HEAD[idx] : KID_HEAD[idx]);
     /* Curve stretch so even moderate openness sounds articulate and high stretch belts brightly. */
     float open = fm_clampf(stretch_eff, 0.0f, 1.0f);
     float open_v = fm_sqrtf(open);
@@ -492,6 +526,9 @@ static void control_step(cdsp_t *d, cdsp_vctrl_t vc[CDSP_VOICES])
     d->s_rev_mix += (d->p.rev_mix - d->s_rev_mix) * 0.040f;
     d->s_width += (d->p.width - d->s_width) * 0.045f;
     d->s_bend += (d->p.pitch_bend - d->s_bend) * 0.18f;
+    d->s_voc += (d->p.voc_mix - d->s_voc) * 0.05f;
+    if (d->s_voc < 0.002f && d->p.voc_mix <= 0.0f) d->s_voc = 0.0f;
+    voc_set_shift(&d->voc, d->p.voc_shift);
 
     glide_c = d->p.glide_ms <= 2.0f ? 1.0f : ms_to_coeff_ctrl(d->p.glide_ms);
     atk_c = ms_to_coeff_samp(d->p.attack_ms);
@@ -502,6 +539,8 @@ static void control_step(cdsp_t *d, cdsp_vctrl_t vc[CDSP_VOICES])
         float v_glide = (i == 3u) ? glide_c : glide_c * 0.72f; /* backing voices glide slightly creamier */
         float vib_depth_eff, vib_sig, midi_eff, f0, det_cents, det_ratio;
         float vowel_eff, stretch_eff, effort, tilt_hz, pan, ang;
+        const int kid = d->p.kind[i] == CDSP_KID;
+        const float steady = 1.0f - 0.9f * d->s_voc;    /* a vocoder holds its pitch like a machine */
 
         /* Staggered Auto-Choir lag commit. */
         if (v->lag_pending) {
@@ -557,9 +596,10 @@ static void control_step(cdsp_t *d, cdsp_vctrl_t vc[CDSP_VOICES])
             v->vib_phase -= 1.0f;
 
         vib_depth_eff = fm_clampf(d->p.vib_depth + v->req_vib_mod * 0.85f, 0.0f, 1.35f);
-        vib_sig = fm_sin_turns(v->vib_phase) * v->vib_ramp * v->vib_ramp * vib_depth_eff;
+        vib_sig = fm_sin_turns(v->vib_phase) * v->vib_ramp * v->vib_ramp * vib_depth_eff * steady;
+        if (kid) vib_sig *= 0.22f;      /* children sing straight */
 
-        midi_eff = v->cur_midi + d->s_bend + v->req_pitch_mod + v->drift_cur + vib_sig * 0.44f;
+        midi_eff = v->cur_midi + d->s_bend + v->req_pitch_mod + v->drift_cur * steady * (kid ? 1.7f : 1.0f) + vib_sig * 0.44f;
         f0 = 440.0f * fm_exp2f((midi_eff - 69.0f) * (1.0f / 12.0f));
         f0 = fm_clampf(f0, 32.0f, 2200.0f);
 
@@ -571,6 +611,20 @@ static void control_step(cdsp_t *d, cdsp_vctrl_t vc[CDSP_VOICES])
         vc[i].inc1 = f0 * (1.0f / CDSP_SR);
         vc[i].inc2 = (f0 * det_ratio) * (1.0f / CDSP_SR);
         vc[i].det_mix = d->s_width * 0.42f;
+
+        /* More singers behind the mouth: each a little out of tune, wandering at a pace of its own. */
+        vc[i].nx = 2u * (d->p.size - 1u);
+        vc[i].xnorm = 1.0f;
+        if (vc[i].nx) {
+            static const float X_CENTS[CDSP_XTRA] = {11.0f, -13.0f, 19.0f, -8.0f, 6.0f, -21.0f};
+            uint32_t k;
+            for (k = 0u; k < vc[i].nx; k++) {
+                float w = fm_sin_turns(v->vib_phase + (float)k * 0.29f + 0.4f) * vib_sig * 9.0f
+                        + X_CENTS[k] * (0.75f + 0.25f * fm_sin_turns(d->chor_lfo * (float)(k + 1u) + (float)i * 0.21f));
+                vc[i].xinc[k] = f0 * (1.0f + w * 0.00057779f) * (1.0f / CDSP_SR);
+            }
+            vc[i].xnorm = 1.0f / fm_sqrtf(1.0f + 0.62f * (float)vc[i].nx);
+        }
 
         /* Effective vowel & mouth stretch (pressure lifts stretch smoothly). */
         vowel_eff = fm_clampf(d->s_vowel + v->req_vowel_mod, 0.0f, 1.0f);
@@ -584,7 +638,9 @@ static void control_step(cdsp_t *d, cdsp_vctrl_t vc[CDSP_VOICES])
         tilt_hz = 420.0f + effort * effort * 3380.0f;
         vc[i].tilt_c = 1.0f - fm_expf(-FM_TWO_PI * tilt_hz * (1.0f / CDSP_SR));
         vc[i].effort = effort;
-        vc[i].breath_g = d->s_breath * (0.045f + 0.145f * (0.35f + 0.65f * stretch_eff));
+        vc[i].breath_g = d->s_breath * (0.045f + 0.145f * (0.35f + 0.65f * stretch_eff)) * (kid ? 1.6f : 1.0f);
+        vc[i].chest = kid ? 0.25f : 1.0f;
+        vc[i].lvl = kid ? 1.75f : d->p.kind[i] == CDSP_MAN && i >= 2u ? 1.25f : 1.0f;     /* no kind drowns another */
 
         /* Backing voices have slightly gentler attack so chords bloom around the lead. */
         vc[i].env_tgt = v->req_gate ? (v->cur_vel * (0.72f + 0.36f * stretch_eff)) : 0.0f;
@@ -604,6 +660,9 @@ static void control_step(cdsp_t *d, cdsp_vctrl_t vc[CDSP_VOICES])
                                            0.0f, 1.0f);
         d->telem[i].vowel_eff = vowel_eff;
         d->telem[i].stretch_eff = stretch_eff;
+        if (d->s_voc > 0.01f)       /* the mouths speak with the vocoder */
+            d->telem[i].stretch_eff = lerpf(stretch_eff, 0.04f + 0.96f * d->voc.level, d->s_voc);
+        d->telem[i].kind = d->p.kind[i];
         d->telem[i].vib_sig = fm_clampf(vib_sig, -1.0f, 1.0f);
         d->telem[i].gated = v->req_gate;
         d->telem[i].enabled = v->req_enabled;
@@ -647,11 +706,14 @@ void cdsp_render(cdsp_t *d, int32_t *lr, uint32_t n, uint32_t master_q12)
             chunk = d->ctrl_rem;
 
         dry_g = 1.0f - 0.35f * d->s_rev_mix;
-        wet_g = d->s_rev_mix * 0.92f;
+        wet_g = d->s_rev_mix * 0.92f * (1.0f - 0.55f * d->s_voc);    /* words need a drier room */
         chor_wet = d->s_width * 0.28f;
 
-        for (uint32_t s = 0u; s < chunk; s++, i++) {
-            float mix_l = 0.0f, mix_r = 0.0f;
+        /* The singers first, a chunk at a time, then the vocoder over their raw tone, then the room. */
+        const int voc_on = d->s_voc > 0.0f, sing = d->s_voc < 0.995f;
+        float dry_l[CDSP_CTRL_DIV], dry_r[CDSP_CTRL_DIV], car[CDSP_CTRL_DIV], vout[CDSP_CTRL_DIV];
+        for (uint32_t s = 0u; s < chunk; s++) {
+            float mix_l = 0.0f, mix_r = 0.0f, raw = 0.0f;
 
             for (v_idx = 0u; v_idx < CDSP_VOICES; v_idx++) {
                 cdsp_voice_t *v = &d->v[v_idx];
@@ -676,6 +738,29 @@ void cdsp_render(cdsp_t *d, int32_t *lr, uint32_t n, uint32_t master_q12)
                     float g2 = glottal_sample(v->phase2, c->inc2, c->effort, &open2);
                     glot = glot * (1.0f - 0.42f * c->det_mix) + g2 * (0.58f * c->det_mix);
                     open1 = 0.65f * open1 + 0.35f * open2;
+                }
+
+                if (c->nx) {
+                    float op;
+                    for (k = 0u; k < c->nx; k++) {
+                        v->xph[k] += c->xinc[k];
+                        if (v->xph[k] >= 1.0f) v->xph[k] -= 1.0f;
+                        glot += glottal_sample(v->xph[k], c->xinc[k], c->effort, &op);
+                    }
+                    glot *= c->xnorm;
+                }
+                if (voc_on) {
+                    float w = 2.0f * v->phase1 - 1.0f - poly_blep(v->phase1, c->inc1)
+                            + 0.7f * (2.0f * v->phase2 - 1.0f - poly_blep(v->phase2, c->inc2));
+                    for (k = 0u; k < c->nx; k++)
+                        w += 0.6f * (2.0f * v->xph[k] - 1.0f - poly_blep(v->xph[k], c->xinc[k]));
+                    if (c->det_mix <= 0.005f) {     /* (phase2 is the glottis's only with some WIDTH) */
+                        v->phase2 += c->inc2;
+                        if (v->phase2 >= 1.0f) v->phase2 -= 1.0f;
+                    }
+                    raw += w * c->xnorm * v->env * c->shim;
+                    if (!sing)
+                        continue;
                 }
 
                 /* Dynamic glottal tilt lowpass. */
@@ -706,16 +791,29 @@ void cdsp_render(cdsp_t *d, int32_t *lr, uint32_t n, uint32_t master_q12)
                       + svf_bp_step(&v->fm[2], exc)
                       - svf_bp_step(&v->fm[3], exc);
 
-                chest = v->chest_lp * (0.24f - 0.14f * c->effort);
-                out_v = (tract * 1.48f + chest) * v->env * c->shim;
+                chest = v->chest_lp * (0.24f - 0.14f * c->effort) * c->chest;
+                out_v = (tract * 1.48f + chest) * v->env * c->shim * c->lvl;
 
                 mix_l += out_v * c->pan_l;
                 mix_r += out_v * c->pan_r;
             }
 
             /* Scale 4-voice sum to sit comfortably around -14..-10 dBFS RMS with room to belt. */
-            mix_l *= 1.32f;
-            mix_r *= 1.32f;
+            dry_l[s] = mix_l * 1.32f;
+            dry_r[s] = mix_r * 1.32f;
+            car[s] = raw;
+        }
+
+        if (voc_on) {
+            voc_process(&d->voc, car, d->mod ? d->mod + i : 0, vout, chunk, d->p.voc_drive, d->p.voc_rate);
+            for (uint32_t s = 0u; s < chunk; s++) {
+                dry_l[s] += (vout[s] - dry_l[s]) * d->s_voc;
+                dry_r[s] += (vout[s] - dry_r[s]) * d->s_voc;
+            }
+        }
+
+        for (uint32_t s = 0u; s < chunk; s++, i++) {
+            float mix_l = dry_l[s], mix_r = dry_r[s];
 
             if (pl) {
                 /* Subtle modulated stereo ensemble chorus. */

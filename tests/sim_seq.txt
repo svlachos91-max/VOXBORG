@@ -1,0 +1,181 @@
+# The track: record, loop, play over it, quantize, save, reboot.
+wait 850
+expect seq 0
+# nothing recorded yet
+tap PLAY
+wait 60
+expect seq 0
+# 1. REC waits for the first note, then records; PLAY closes the loop and plays at once.
+tap REC
+wait 500
+expect seq 1
+shot seq_armed.png
+wav seq_take.wav
+key 7 down 90 40
+wait 60
+expect seq 3
+wait 540
+key 7 up
+key 11 down 100 60
+wait 600
+shot seq_rec.png
+key 11 up
+key 14 down 110 100
+wait 600
+key 14 up
+wait 200
+tap PLAY
+wait 200
+expect seq 4
+expect gates 0
+expect sung 15
+expect sung_lead 60
+shot seq_play.png
+wait 600
+expect sung_lead 64
+wait 600
+expect sung_lead 67
+leds
+# 2. it loops
+wait 750
+expect sung_lead 60
+expect sung 15
+# 3. keys played over it take the mouths, and give them back
+key 16 down 100 40
+wait 100
+expect lead 69
+expect gates 15
+expect seq 4
+key 16 up
+wait 100
+expect gates 0
+expect sung 15
+wait 4000
+wavstop
+# 4. PLAY stops, silent
+tap PLAY
+wait 60
+expect seq 0
+expect sung 0
+# 5. the TRACK page
+tap SEQ
+wait 60
+expect page 6
+turn K1 20
+wait 60
+expect bpm 120
+turn K2 3
+wait 60
+expect quant 3
+wait 100
+shot seq_page.png
+# 6. count-in with the click; whole bars
+turn K4 1
+tap REC
+wait 300
+expect seq 2
+wait 1750
+expect seq 3
+key 7 down 90 40
+wait 400
+key 7 up
+wait 1450
+tap PLAY
+wait 100
+expect seq 4
+expect seq_len 1920
+# 7. saved, there after a power-off
+tap PLAY
+wait 60
+tap SAVE
+wait 100
+expect seq_dirty 0
+expect store_writes 2
+reboot
+wait 850
+expect bpm 120
+expect quant 3
+expect seq_len 1920
+tap PLAY
+wait 100
+expect seq 4
+expect sung_lead 60
+# 8. giving up a new take keeps the old one; hold = drone still there
+tap PLAY
+wait 60
+tap REC
+wait 60
+expect seq 2
+tap REC
+wait 60
+expect seq 0
+expect seq_len 1920
+press PLAY
+wait 700
+release PLAY
+wait 60
+expect hold 1
+expect seq 0
+# 9. REC held deletes the track; only SAVE makes it final
+press PLAY
+wait 700
+release PLAY
+wait 60
+expect hold 0
+press REC
+wait 500
+shot seq_hold.png
+expect seq_len 1920
+wait 600
+release REC
+wait 60
+shot seq_deleted.png
+expect seq 0
+expect seq_n 0
+expect seq_dirty 1
+expect bpm 120
+tap PLAY
+wait 60
+expect seq 0
+reboot
+wait 850
+expect seq_len 1920
+# while it plays, then for good
+tap PLAY
+wait 200
+press REC
+wait 1100
+release REC
+wait 60
+expect seq 0
+expect sung 0
+tap SAVE
+wait 100
+expect seq_dirty 0
+reboot
+wait 850
+expect seq_n 0
+expect bpm 120
+# a long press at the end of a take throws it away; a note played while REC is down records
+turn K1 0
+tap REC
+wait 2100
+key 7 down 90 40
+wait 300
+key 7 up
+press REC
+wait 1100
+release REC
+wait 60
+expect seq_n 0
+# a short press still records
+tap REC
+wait 2200
+expect seq 3
+key 7 down 90 40
+wait 300
+key 7 up
+tap REC
+wait 60
+expect seq 0
+expect seq_n >0

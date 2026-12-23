@@ -6,9 +6,10 @@
 #include "choir_dsp.h"
 #include "mouth_gfx.h"
 #include "presets.h"
+#include "seq.h"
 
 #define SET_MAGIC 0x43485231u /* "CHR1" */
-#define SET_VER 1u
+#define SET_VER 2u            /* 1: without what follows presets[] in settings_t */
 
 enum {
     PG_SING = 0, /* HOME */
@@ -17,18 +18,34 @@ enum {
     PG_VIB = 3,  /* LFO */
     PG_SPACE = 4,/* FX */
     PG_TOUCH = 5,/* GLO */
-    NPAGES = 6
+    PG_TRACK = 6,/* SEQ (nothing held) */
+    PG_CHOIR = 7,/* ENV again */
+    PG_VOC = 8,  /* FX again */
+    PG_LOOK = 9, /* GLO again */
+    NPAGES = 10
 };
 
 static const char *const PAGE_NAME[NPAGES] = {
-    "SING", "HARMONY", "VOICE", "VIBRATO", "SPACE", "TOUCH"
+    "SING", "HARMONY", "VOICE", "VIBRATO", "SPACE", "TOUCH", "TRACK", "CHOIR", "VOCODER", "LOOK"
 };
 static const uint8_t PAGE_BTN[NPAGES] = {
-    B_HOME, B_EDIT, B_ENV, B_LFO, B_FX, B_GLO
+    B_HOME, B_EDIT, B_ENV, B_LFO, B_FX, B_GLO, B_SEQ, B_ARP, B_FX, B_GLO
 };
 static const char *const PRS_TGT_NAME[PRS_NTGTS] = {
     "OPEN", "VOWEL", "VIB", "PITCH", "BOTH"
 };
+
+/* Who sings and the vocoder, a preset's own. men + women + kids = its voice_count. */
+typedef struct {
+    uint8_t men, women, kids, size;
+    uint8_t voc_mix;         /* 0 = off .. 100 */
+    uint8_t voc_src;         /* VOC_SRC_* */
+    uint8_t voc_level;       /* 0..100, 50 = as levelled */
+    int8_t voc_shift;        /* semitones */
+} choir_mix_t;
+
+enum { HEADS_AUTO = 0, HEADS_FACES, HEADS_ROBOTS, HEADS_LIPS, HEADS_N };
+static const char *const HEADS_NAME[HEADS_N] = {"AUTO", "FACES", "ROBOTS", "LIPS"};
 
 typedef struct {
     uint32_t magic;
@@ -41,7 +58,11 @@ typedef struct {
     uint8_t vel_depth;       /* 0..100 */
     uint8_t rsv;
     choir_preset_t presets[CHOIR_NPRESETS];
+    choir_mix_t mix[CHOIR_NPRESETS];
+    uint8_t heads;           /* HEADS_* */
+    uint8_t rsv2[3];
 } settings_t;
+#define SET_V1_BYTES ((int)__builtin_offsetof(settings_t, mix))
 
 static settings_t set;
 static uint8_t set_dirty;
@@ -51,6 +72,24 @@ static cdsp_pool_t dsp_pool PLAT_POOL;
 static mgfx_state_t mgfx PLAT_POOL;
 static cdsp_t dsp;
 static harm_state_t harm;
+
+/* The recorded track: the render plays it, the main loop records and edits it under plat_lock. */
+static seq_t seq PLAT_POOL;
+static uint8_t seq_io[SEQ_PART_BYTES] PLAT_POOL __attribute__((aligned(4)));
+static uint8_t seq_dirty;
+
+/* The voice of the take: what the vocoder said, a frame every vft ticks (about 100 a second), so it follows the
+ * tempo with the chords and keeps its pitch. The render writes and reads it. */
+#define VREC_MAX 6000u                  /* a minute */
+#define VREC_MAGIC 0x31435643u          /* "CVC1" */
+static uint8_t vrec[VREC_MAX][VOC_FRAME] PLAT_POOL;
+static volatile uint32_t vrec_n;
+static volatile uint32_t vrec_ft = 8u;
+static uint8_t vrec_peak;
+static uint8_t vrec_dirty;
+typedef struct { uint32_t magic, n, ft, sum; uint16_t gen, rsv; } vrec_hdr_t;
+static uint8_t live_prs[CDSP_VOICES];   /* 0..15, what publish_audio last gave each voice */
+static const char *const QUANT_NAME[SEQ_NQ] = {"OFF", "1/4", "1/8", "1/16"};
 
 /* Lock-free main-loop -> audio-ISR snapshot (single writer, single reader). */
 typedef struct {
@@ -64,6 +103,9 @@ typedef struct {
     float s_mod[CDSP_VOICES];
     float vib_mod[CDSP_VOICES];
     float p_mod[CDSP_VOICES];
+    uint8_t prs_target;      /* for the track's own pressure */
+    float prs_depth;
+    uint8_t want_mic;
 } audio_snap_t;
 
 static audio_snap_t snap_buf[2];
@@ -92,6 +134,15 @@ static struct {
     uint32_t sel_t;
     uint32_t arp_t;
     uint32_t save_t;
+    uint32_t play_t;
+    uint32_t rec_t;
+    uint8_t rec_told;
+
+    /* The track as last seen by the main loop */
+    seq_ev_t trk;            /* what it sings */
+    uint8_t trk_on;          /* it is heard (playing, no key held) */
+    uint8_t trk_state;
+    uint32_t trk_pos, trk_onsets;
 
     /* External MIDI live modulation */
     float midi_bend;         /* -2..+2 st */
@@ -154,6 +205,100 @@ static inline choir_preset_t *cur_p(void)
     return &set.presets[set.cur_preset % CHOIR_NPRESETS];
 }
 
+static inline choir_mix_t *cur_m(void)
+{
+    return &set.mix[set.cur_preset % CHOIR_NPRESETS];
+}
+
+static void mix_default(choir_mix_t *m, uint32_t voices)
+{
+    m->men = voices >= 4u ? 2u : voices >= 2u ? 1u : 0u;
+    m->women = voices >= 3u ? 2u : 1u;
+    m->kids = 0u;
+    m->size = 1u;
+    m->voc_mix = 0u;
+    m->voc_src = VOC_SRC_MIC;
+    m->voc_level = 50u;
+    m->voc_shift = 0;
+}
+
+/* Men take the lowest of the singing slots, children the highest. */
+static void mix_kinds(const choir_mix_t *m, uint8_t enabled, uint8_t kind[CDSP_VOICES])
+{
+    uint32_t v, n = 0u;
+    for (v = 0u; v < CDSP_VOICES; v++) {
+        if (!((enabled >> v) & 1u)) {
+            kind[v] = v < 2u ? CDSP_MAN : CDSP_WOMAN;
+            continue;
+        }
+        kind[v] = n < m->men ? CDSP_MAN : n < (uint32_t)m->men + m->women ? CDSP_WOMAN : CDSP_KID;
+        n++;
+    }
+}
+
+/* A child cannot sing the bass's low C: backing notes too deep for the singer go up an octave, if that stays at or
+ * under the melody. */
+static int32_t fold_note(int32_t note, int32_t lead, uint32_t slot, uint8_t kind, int choir)
+{
+    int32_t lo = kind == CDSP_KID ? 57 : kind == CDSP_WOMAN ? 48 : 0;
+    if (choir && slot < 3u && note >= 0)
+        while (note < lo && note + 12 <= lead)
+            note += 12;
+    return note;
+}
+
+/* --------------------------------------------------------- the microphone --- */
+/* RemoteFM1 hands the visitor's audio input over (host/rfm1.c: rfm1_audio_in); on an FM-1 it is what the computer plays
+ * to it over USB (plat_usb_audio_in). */
+static float mic_buf[APP_BLOCK];
+static volatile uint8_t mic_live;       /* there is an input */
+#ifdef PLAT_RFM1
+#define MIC_FIFO 2048u
+static float mic_fifo[MIC_FIFO];
+static uint32_t mic_w, mic_r;
+void app_audio_in(const int16_t *lr, uint32_t n)
+{
+    while (n--) {
+        mic_fifo[mic_w++ % MIC_FIFO] = ((float)lr[0] + (float)lr[1]) * (0.5f / 32768.0f);
+        lr += 2;
+    }
+    if (mic_w - mic_r > 1024u)
+        mic_r = mic_w - 256u;           /* fell behind: back to the shortest delay */
+}
+void app_audio_in_info(uint32_t state, uint32_t latency)
+{
+    (void)latency;
+    mic_live = state ? 1u : 0u;
+    mic_r = mic_w;
+}
+static const float *mic_take(uint32_t n)
+{
+    uint32_t i;
+    if (!mic_live) return 0;
+    if (mic_w - mic_r < n)
+        for (i = 0u; i < n; i++) mic_buf[i] = 0.0f;
+    else
+        for (i = 0u; i < n; i++) mic_buf[i] = mic_fifo[mic_r++ % MIC_FIFO];
+    return mic_buf;
+}
+#else
+static const float *mic_take(uint32_t n)
+{
+    static uint32_t quiet = SEQ_SR;
+    const int32_t *in = plat_usb_audio_in();
+    uint32_t i, any = 0u;
+    if (in)
+        for (i = 0u; i < n; i++) {
+            any |= (uint32_t)in[2u * i] | (uint32_t)in[2u * i + 1u];
+            mic_buf[i] = ((float)in[2u * i] + (float)in[2u * i + 1u]) * (0.5f / 8388608.0f);
+        }
+    /* A computer that plays nothing sends plain zeros; an open microphone never does. */
+    quiet = any ? 0u : quiet < SEQ_SR ? quiet + n : quiet;
+    mic_live = in && quiet < SEQ_SR ? 1u : 0u;
+    return mic_live ? mic_buf : 0;
+}
+#endif
+
 /* ------------------------------------------------------- param conversion --- */
 static uint8_t count_to_mask(uint8_t cnt)
 {
@@ -188,6 +333,24 @@ static void preset_to_dsp(const choir_preset_t *pr, cdsp_params_t *dp)
     dp->rev_damp = (float)pr->rev_damp * 0.01f;
     dp->width = (float)pr->width * 0.01f;
     dp->pitch_bend = ui.midi_bend;
+    {
+        const choir_mix_t *m = cur_m();
+        mix_kinds(m, count_to_mask(pr->voice_count), dp->kind);
+        dp->size = m->size;
+        dp->voc_src = m->voc_src;
+        dp->voc_shift = m->voc_shift;
+        dp->voc_mix = (float)m->voc_mix * 0.01f;
+        dp->voc_drive = (float)m->voc_level * 0.02f;
+        dp->voc_rate = (float)seq.bpm * (2.0f / 60.0f);     /* the robot speaks in eighths */
+    }
+}
+
+static void look_heads(void)
+{
+    uint8_t h = set.heads;
+    mgfx_set_heads(&mgfx, h == HEADS_LIPS ? MGFX_HEAD_LIPS
+                          : h == HEADS_ROBOTS || (h == HEADS_AUTO && cur_m()->voc_mix >= 50u) ? MGFX_HEAD_ROBOTS
+                          : MGFX_HEAD_FACES);
 }
 
 static void sync_harm_cfg(void)
@@ -202,7 +365,27 @@ static void sync_harm_cfg(void)
     hc.scale_lock = pr->scale_lock;
     harm_set_cfg(&harm, &hc);
     mgfx_set_style(&mgfx, pr->layout, pr->palette);
+    look_heads();
 }
+
+/* Pressure vp (0..1, depth applied) into a voice's modulations. */
+static void prs_to_mods(uint8_t target, float vp, float *vow, float *str, float *vib, float *pit)
+{
+    *vow = *str = *vib = *pit = 0.0f;
+    switch (target) {
+    case PRS_TGT_STRETCH: *str = vp * 0.72f; break;
+    case PRS_TGT_VOWEL:   *vow = vp * 0.75f; break;
+    case PRS_TGT_VIB:     *vib = vp * 0.90f; break;
+    case PRS_TGT_PITCH:   *pit = vp; break; /* +1 semitone expressive scoop */
+    case PRS_TGT_STRETCH_VOW:
+    default:
+        *str = vp * 0.62f;
+        *vow = vp * 0.55f;
+        break;
+    }
+}
+
+static void track_feed(void);
 
 static void publish_audio(void)
 {
@@ -225,6 +408,9 @@ static void publish_audio(void)
     s->gate_mask = harm.out.gate_mask;
     s->enabled_mask = count_to_mask(pr->voice_count);
     s->use_lag = (pr->mode == HARM_MODE_CHOIR) ? 1u : 0u;
+    s->prs_target = set.prs_target;
+    s->prs_depth = depth;
+    s->want_mic = (cur_m()->voc_mix && cur_m()->voc_src == VOC_SRC_MIC) ? 1u : 0u;
 
     for (v = 0u; v < CDSP_VOICES; v++) {
         float vp = max_p;
@@ -239,40 +425,142 @@ static void publish_audio(void)
             /* Backing mouths empathetically follow 75% of the lead's mouth stretch! */
             vp = max_p * 0.75f;
         }
+        live_prs[v] = (uint8_t)clamp((int32_t)(vp * 15.0f + 0.5f), 0, 15);
         vp *= depth;
 
         s->notes[v] = harm.out.notes[v];
         s->vel[v] = harm.out.vel[v];
-        s->v_mod[v] = 0.0f;
-        s->s_mod[v] = 0.0f;
-        s->vib_mod[v] = 0.0f;
-        s->p_mod[v] = 0.0f;
-
-        switch (set.prs_target) {
-        case PRS_TGT_STRETCH:
-            s->s_mod[v] = vp * 0.72f;
-            break;
-        case PRS_TGT_VOWEL:
-            s->v_mod[v] = vp * 0.75f;
-            break;
-        case PRS_TGT_VIB:
-            s->vib_mod[v] = vp * 0.90f;
-            break;
-        case PRS_TGT_PITCH:
-            s->p_mod[v] = vp * 1.0f; /* +1 semitone expressive scoop */
-            break;
-        case PRS_TGT_STRETCH_VOW:
-        default:
-            s->s_mod[v] = vp * 0.62f;
-            s->v_mod[v] = vp * 0.55f;
-            break;
-        }
+        prs_to_mods(set.prs_target, vp, &s->v_mod[v], &s->s_mod[v], &s->vib_mod[v], &s->p_mod[v]);
     }
 
     __asm__ volatile("" ::: "memory");
     snap_idx = next;
     snap_seq++;
+    track_feed();
 }
+
+/* ------------------------------------------------------------------ track --- */
+static void track_finish(int play, const char *why)
+{
+    uint32_t f = plat_lock();
+    int ok = seq_finish(&seq, play);
+    if (!ok || vrec_peak < 24u)
+        vrec_n = 0u;                    /* nobody spoke: the vocoder stays live over the loop */
+    plat_unlock(f);
+    seq_dirty = 1u;
+    vrec_dirty = 1u;
+    app_say(why ? why : play && ok ? "PLAY" : "RECORDED", !ok ? "EMPTY" : vrec_n ? "CHORDS + VOICE" : "CHORDS");
+}
+
+/* The live voices to the take, whenever they change (and while a take waits for its first note). */
+static void track_feed(void)
+{
+    seq_ev_t e;
+    uint32_t v, f;
+    int full;
+    uint8_t st = seq.state;
+    if (st != SEQ_ARMED && st != SEQ_REC)
+        return;
+    e.t = 0u;
+    e.prs[0] = (uint8_t)(live_prs[0] | (live_prs[1] << 4));
+    e.prs[1] = (uint8_t)(live_prs[2] | (live_prs[3] << 4));
+    for (v = 0u; v < SEQ_VOICES; v++) {
+        e.note[v] = harm.out.notes[v];
+        e.vel[v] = harm.out.vel[v] > 127u ? 127u : harm.out.vel[v];
+    }
+    e.gf = (uint8_t)((harm.out.gate_mask & 15u) | (cur_p()->mode == HARM_MODE_CHOIR ? SEQ_F_LAG : 0u));
+    e.chord = (cur_p()->mode == HARM_MODE_CHOIR && harm.out.chord.root >= 0)
+              ? (uint8_t)(((uint32_t)harm.out.chord.root << 4) | harm.out.chord.qual) : SEQ_NO_CHORD;
+    f = plat_lock();
+    full = seq_feed(&seq, &e);
+    plat_unlock(f);
+    if (st == SEQ_ARMED && seq.state == SEQ_REC)
+        seq_dirty = 1u;
+    if (full)
+        track_finish(0, "TRACK FULL");
+}
+
+static void track_stop(void)
+{
+    uint32_t f = plat_lock();
+    seq_stop(&seq);
+    plat_unlock(f);
+}
+
+/* What the track does now, one coherent copy for the lights, the mouths and the screen. */
+static void track_look(void)
+{
+    uint32_t f = plat_lock();
+    ui.trk = seq.cur;
+    ui.trk_state = seq.state;
+    ui.trk_pos = seq.pos;
+    ui.trk_on = (seq.state == SEQ_PLAY && !harm.out.gate_mask) ? 1u : 0u;
+    plat_unlock(f);
+    if (ui.trk_onsets != seq.onsets) {
+        ui.trk_onsets = seq.onsets;
+        if (ui.trk_on)
+            mgfx_impulse(&mgfx, (uint8_t)(ui.trk.gf & 15u), 0.45f + 0.55f * ((float)ui.trk.vel[3] * (1.0f / 127.0f)));
+    }
+}
+
+static int track_get(uint32_t p, uint8_t *buf, uint32_t cap)
+{
+    return plat_store_load(OBJ_TRACK0 + p, buf, cap);
+}
+
+/* The voice is too long for a store object: it has sectors of the data area, its header written last. */
+#define VREC_AT ((PLAT_DATA_LO + 0xFFFu) & ~0xFFFu)
+static uint32_t vrec_sum(const uint8_t *p, uint32_t n)
+{
+    uint32_t h = 2166136261u;
+    while (n--) h = (h ^ *p++) * 16777619u;
+    return h;
+}
+static int vrec_store(void)
+{
+    vrec_hdr_t h;
+    uint32_t bytes = vrec_n * VOC_FRAME, off;
+    if (plat_data_erase(VREC_AT)) return -1;
+    if (!bytes) return 0;
+    for (off = 0x1000u; off < bytes + 32u; off += 0x1000u)
+        if (plat_data_erase(VREC_AT + off)) return -1;
+    for (off = 0u; off < bytes; off += 256u)
+        if (plat_data_write(VREC_AT + 32u + off, &vrec[0][0] + off, bytes - off < 256u ? bytes - off : 256u)) return -1;
+    h.magic = VREC_MAGIC; h.n = vrec_n; h.ft = vrec_ft; h.sum = vrec_sum(&vrec[0][0], bytes); h.gen = 0u; h.rsv = 0u;
+    return plat_data_write(VREC_AT, &h, sizeof h) ? -1 : 0;
+}
+static void vrec_load(void)
+{
+    const uint8_t *p = plat_data(VREC_AT);
+    vrec_hdr_t h;
+    uint32_t i;
+    vrec_n = 0u;
+    if (!p || !seq.n) return;
+    for (i = 0u; i < sizeof h; i++) ((uint8_t *)&h)[i] = p[i];
+    if (h.magic != VREC_MAGIC || !h.n || h.n > VREC_MAX || h.ft < 4u || h.ft > 400u) return;
+    for (i = 0u; i < h.n * VOC_FRAME; i++) (&vrec[0][0])[i] = p[32u + i];
+    if (vrec_sum(&vrec[0][0], h.n * VOC_FRAME) != h.sum) return;
+    vrec_ft = h.ft;
+    vrec_n = h.n;
+}
+
+static int track_save(void)
+{
+    uint32_t p;
+    seq.gen++;
+    for (p = 0u; p < seq_parts(&seq); p++) {
+        uint32_t n = seq_pack(&seq, p, seq_io);
+        if (plat_store_save(OBJ_TRACK0 + p, seq_io, n) != 0)
+            return -1;
+    }
+    if (vrec_dirty && vrec_store() != 0)
+        return -1;
+    vrec_dirty = 0u;
+    seq_dirty = 0u;
+    return 0;
+}
+
+static uint8_t sung_gates(void) { return ui.trk_on ? (uint8_t)(ui.trk.gf & 15u) : harm.out.gate_mask; }
 
 static uint8_t scale_vel(uint32_t raw_vel)
 {
@@ -284,36 +572,126 @@ static uint8_t scale_vel(uint32_t raw_vel)
 }
 
 /* ----------------------------------------------------------- audio render --- */
+static struct { uint32_t left; int32_t ph; uint32_t inc; int32_t amp; } clk;
+
+/* The metronome: a short triangle blip that fades out, at the MASTER level, only while recording. */
+static void render_click(int32_t *lr, uint32_t n, uint32_t master_q12)
+{
+    uint32_t i;
+    if (seq.click_req) {
+        clk.inc = seq.click_req == 2u ? 2900u : 1950u;      /* ~1950 Hz on the bar, ~1310 Hz on the beat */
+        clk.amp = seq.click_req == 2u ? 26 : 18;
+        clk.ph = 0;
+        clk.left = 1024u;
+        seq.click_req = 0u;
+    }
+    for (i = 0u; i < n && clk.left; i++, clk.left--) {
+        int32_t tri = clk.ph < 32768 ? clk.ph - 16384 : 49152 - clk.ph;        /* +-16384 */
+        int32_t x = ((tri * clk.amp) >> 10) * (int32_t)clk.left;               /* +-426000, 24-bit scale */
+        x = (x >> 6) * (int32_t)(master_q12 > 4096u ? 4096u : master_q12) >> 6;
+        clk.ph = (clk.ph + (int32_t)clk.inc) & 65535;
+        lr[2u * i] = clamp(lr[2u * i] + x, -8388608, 8388607);
+        lr[2u * i + 1u] = clamp(lr[2u * i + 1u] + x, -8388608, 8388607);
+    }
+}
+
 void app_render(int32_t *lr, uint32_t n, uint32_t master_q12)
 {
+    static uint8_t was_track;
+    const audio_snap_t *s;
+    uint32_t v, sseq, chg;
+    uint8_t track;
+    int fresh, swap;
+
     if (panic_req) {
         panic_req = 0u;
         cdsp_panic(&dsp);
     }
-    uint32_t seq = snap_seq;
-    if (seq != snap_applied) {
-        const audio_snap_t *s = &snap_buf[snap_idx];
-        uint32_t v;
+    chg = seq_advance(&seq, n);
+    sseq = snap_seq;
+    fresh = sseq != snap_applied;
+    s = &snap_buf[snap_idx];
+    snap_applied = sseq;
+    if (fresh)
         cdsp_set_params(&dsp, &s->params);
-        for (v = 0u; v < CDSP_VOICES; v++) {
-            uint8_t g = (uint8_t)((s->gate_mask >> v) & 1u);
-            uint8_t en = (uint8_t)((s->enabled_mask >> v) & 1u);
-            cdsp_set_voice(&dsp, v, s->notes[v], g, en, s->vel[v], s->use_lag);
+
+    /* Played keys come first; the track sings on as soon as they are let go. */
+    track = (seq.state == SEQ_PLAY && !s->gate_mask) ? 1u : 0u;
+    swap = track != was_track;
+    was_track = track;
+    cdsp_set_modulator(&dsp, s->want_mic && n <= APP_BLOCK ? mic_take(n) : 0);
+    if (track && vrec_n) {              /* the take's own voice; a key held gives the live one back */
+        uint32_t at = seq.pos / vrec_ft, nv = vrec_n;
+        voc_play(&dsp.voc, at < nv ? vrec[at] : 0, at + 1u < nv ? vrec[at + 1u] : 0,
+                 (float)(seq.pos - at * vrec_ft) / (float)vrec_ft);
+    } else {
+        voc_live(&dsp.voc);
+    }
+    for (v = 0u; v < CDSP_VOICES; v++) {
+        uint8_t en = (uint8_t)((s->enabled_mask >> v) & 1u), kind = s->params.kind[v];
+        if (track) {
+            const int lag = (seq.cur.gf & SEQ_F_LAG) ? 1 : 0;
+            const int32_t note = fold_note(seq.cur.note[v], seq.cur.note[3], v, kind, lag);
+            if (swap || (chg & SEQ_CHG_VOICE) || dsp.v[v].req_enabled != en || (fresh && note >= 0 && dsp.v[v].lag_note != note))
+                cdsp_set_voice(&dsp, v, note, (uint8_t)((seq.cur.gf >> v) & 1u), en, seq.cur.vel[v], lag);
+            if (swap || fresh || chg) {
+                float vow, str, vib, pit;
+                prs_to_mods(s->prs_target, (float)seq_prs(&seq.cur, v) * (1.0f / 15.0f) * s->prs_depth,
+                            &vow, &str, &vib, &pit);
+                cdsp_set_voice_expr(&dsp, v, vow, str, vib, pit);
+            }
+        } else if (fresh || swap) {
+            cdsp_set_voice(&dsp, v, fold_note(s->notes[v], s->notes[3], v, kind, s->use_lag), (uint8_t)((s->gate_mask >> v) & 1u),
+                           en, s->vel[v], s->use_lag);
             cdsp_set_voice_expr(&dsp, v, s->v_mod[v], s->s_mod[v], s->vib_mod[v], s->p_mod[v]);
         }
-        snap_applied = seq;
     }
     cdsp_render(&dsp, lr, n, master_q12);
+    {
+        static uint8_t was_rec;
+        const uint8_t rec = seq.state == SEQ_REC ? 1u : 0u;
+        if (rec && !was_rec) {
+            vrec_n = 0u;
+            vrec_peak = 0u;
+            vrec_ft = seq.bpm * 8u / 100u;          /* 480 ticks a beat: about 10 ms */
+        }
+        was_rec = rec;
+        if (rec) {
+            const uint32_t at = seq.pos / vrec_ft;
+            while (vrec_n <= at && vrec_n < VREC_MAX) {
+                uint8_t *q = vrec[vrec_n];
+                uint32_t b;
+                if (dsp.s_voc > 0.02f) voc_store(&dsp.voc, q);
+                else for (b = 0u; b < VOC_FRAME; b++) q[b] = 0u;
+                if (q[VOC_BANDS + 1u] > vrec_peak) vrec_peak = q[VOC_BANDS + 1u];
+                vrec_n++;
+            }
+        }
+    }
+    render_click(lr, n, master_q12);
 }
 
 void app_panic(void)
 {
+    if (seq.state == SEQ_REC)
+        track_finish(0, 0);
+    track_stop();
     harm_all_notes_off(&harm);
     panic_req = 1u;
     publish_audio();
 }
 
 /* --------------------------------------------------------------- settings --- */
+static void settings_extras(void)       /* what version 1 did not have */
+{
+    uint32_t i;
+    set.ver = SET_VER;
+    set.heads = HEADS_AUTO;
+    set.rsv2[0] = set.rsv2[1] = set.rsv2[2] = 0u;
+    for (i = 0u; i < CHOIR_NPRESETS; i++)
+        mix_default(&set.mix[i], set.presets[i].voice_count);
+}
+
 static void settings_defaults(void)
 {
     uint32_t i;
@@ -328,12 +706,13 @@ static void settings_defaults(void)
     set.rsv = 0u;
     for (i = 0u; i < CHOIR_NPRESETS; i++)
         set.presets[i] = FACTORY_PRESETS[i];
+    settings_extras();
 }
 
 static int settings_valid(const settings_t *s)
 {
     uint32_t i;
-    if (s->magic != SET_MAGIC || s->ver != SET_VER) return 0;
+    if (s->magic != SET_MAGIC || s->ver != SET_VER || s->heads >= HEADS_N) return 0;
     if (s->octave < -2 || s->octave > 2) return 0;
     if (s->cur_preset >= CHOIR_NPRESETS) return 0;
     if (s->prs_target >= PRS_NTGTS) return 0;
@@ -345,19 +724,35 @@ static int settings_valid(const settings_t *s)
         if (p->voice_count < 1u || p->voice_count > 4u) return 0;
         if (p->layout >= MGFX_NLAYOUTS || p->palette >= MGFX_NPALS) return 0;
         if (p->vowel > 100u || p->stretch > 100u || p->rev_mix > 100u) return 0;
+        {
+            const choir_mix_t *m = &s->mix[i];
+            if ((uint32_t)m->men + m->women + m->kids != p->voice_count) return 0;
+            if (m->size < 1u || m->size > CDSP_MAX_SIZE || m->voc_mix > 100u || m->voc_level > 100u) return 0;
+            if (m->voc_src >= VOC_NSRC || m->voc_shift < -12 || m->voc_shift > 12) return 0;
+        }
     }
     return 1;
 }
 
 static void settings_load(void)
 {
-    if (plat_store_load(OBJ_SETTINGS, &set, sizeof set) != (int)sizeof set || !settings_valid(&set))
+    int n = plat_store_load(OBJ_SETTINGS, &set, sizeof set);
+    if (n == SET_V1_BYTES && set.ver == 1u) {       /* saved before the choir could be chosen: kept, and completed */
+        uint32_t i;
+        for (i = 0u; i < CHOIR_NPRESETS; i++)
+            if (set.presets[i].voice_count < 1u || set.presets[i].voice_count > 4u) set.presets[i].voice_count = 4u;
+        settings_extras();
+        n = (int)sizeof set;
+    }
+    if (n != (int)sizeof set || !settings_valid(&set))
         settings_defaults();
 }
 
 void app_init(void)
 {
     settings_load();
+    (void)seq_unpack(&seq, track_get, seq_io);
+    vrec_load();
     harm_init(&harm, 0x2026C401u);
     cdsp_init(&dsp, &dsp_pool, 0x2026C401u);
     mgfx_init(&mgfx);
@@ -538,6 +933,53 @@ static void knob_edit(int k, int32_t d)
             set.vel_depth = step_u8(set.vel_depth, d, 0, 100, 4);
         }
         break;
+    case PG_CHOIR: {
+        choir_mix_t *m = cur_m();
+        uint8_t *who[3];
+        who[0] = &m->men; who[1] = &m->women; who[2] = &m->kids;
+        if (k == 3) {
+            m->size = step_u8(m->size, d > 0 ? 1 : -1, 1, CDSP_MAX_SIZE, 1);
+            break;
+        }
+        if (d > 0 && *who[k] < 4u) {
+            ++*who[k];
+            if ((uint32_t)m->men + m->women + m->kids > 4u) {         /* four mouths: the larger other group gives one up */
+                uint8_t *a = who[(k + 1) % 3], *b = who[(k + 2) % 3];
+                --*(*a >= *b ? a : b);
+            }
+        } else if (d < 0 && *who[k] && (uint32_t)m->men + m->women + m->kids > 1u) {
+            --*who[k];
+        }
+        pr->voice_count = (uint8_t)(m->men + m->women + m->kids);
+        sync_h = 1;
+        break;
+    }
+    case PG_VOC: {
+        choir_mix_t *m = cur_m();
+        if (k == 0) m->voc_mix = step_u8(m->voc_mix, d, 0, 100, 5);
+        else if (k == 1) m->voc_src = d > 0 ? VOC_SRC_ROBOT : VOC_SRC_MIC;
+        else if (k == 2) m->voc_level = step_u8(m->voc_level, d, 0, 100, 4);
+        else m->voc_shift = (int8_t)clamp(m->voc_shift + d, -12, 12);
+        look_heads();
+        break;
+    }
+    case PG_LOOK:
+        if (k == 0) set.heads = (uint8_t)clamp(set.heads + (d > 0 ? 1 : -1), 0, HEADS_N - 1);
+        else if (k == 1) pr->palette = (uint8_t)clamp(pr->palette + (d > 0 ? 1 : -1), 0, MGFX_NPALS - 1);
+        else if (k == 2) pr->layout = (uint8_t)clamp(pr->layout + (d > 0 ? 1 : -1), 0, MGFX_NLAYOUTS - 1);
+        sync_h = 1;
+        break;
+    case PG_TRACK: {
+        uint32_t f = plat_lock();
+        if (k == 0) seq.bpm = (uint16_t)clamp((int32_t)seq.bpm + d, (int32_t)SEQ_BPM_MIN, (int32_t)SEQ_BPM_MAX);
+        else if (k == 1) { seq.quant = step_u8(seq.quant, d > 0 ? 1 : -1, 0, SEQ_NQ - 1, 1); seq_requantize(&seq); }
+        else if (k == 2) seq.loop = d > 0 ? 1u : 0u;
+        else seq.click = d > 0 ? 1u : 0u;
+        plat_unlock(f);
+        seq_dirty = 1u;
+        publish_audio();                /* (the robot speaks in time) */
+        return;
+    }
     default:
         break;
     }
@@ -627,6 +1069,50 @@ static void knob_info(int page, int k, const char **lbl, char *val, uint32_t cap
             *lbl = "VELOC"; s_int(set.vel_depth, nb); s_copy(val, cap, nb); s_cat(val, cap, "%"); *pct = set.vel_depth;
         }
         break;
+    case PG_CHOIR: {
+        const choir_mix_t *m = cur_m();
+        uint8_t n = k == 0 ? m->men : k == 1 ? m->women : m->kids;
+        if (k == 3) {
+            *lbl = "SIZE"; s_copy(val, cap, "x"); s_int(m->size, nb); s_cat(val, cap, nb);
+            *pct = (int32_t)m->size * 100 / (int32_t)CDSP_MAX_SIZE;
+        } else {
+            *lbl = k == 0 ? "MEN" : k == 1 ? "WOMEN" : "KIDS"; s_int(n, nb); s_copy(val, cap, nb); *pct = n * 25;
+        }
+        break;
+    }
+    case PG_VOC: {
+        const choir_mix_t *m = cur_m();
+        if (k == 0) {
+            *lbl = "MIX";
+            if (m->voc_mix) { s_int(m->voc_mix, nb); s_copy(val, cap, nb); s_cat(val, cap, "%"); } else s_copy(val, cap, "OFF");
+            *pct = m->voc_mix;
+        } else if (k == 1) {
+            *lbl = "SOURCE"; s_copy(val, cap, m->voc_src == VOC_SRC_MIC ? "MIC" : "ROBOT"); *pct = m->voc_src ? 100 : 35;
+        } else if (k == 2) {
+            *lbl = "LEVEL"; s_int(m->voc_level, nb); s_copy(val, cap, nb); s_cat(val, cap, "%"); *pct = m->voc_level;
+        } else {
+            *lbl = "SHIFT"; if (m->voc_shift > 0) s_copy(val, cap, "+");
+            s_int(m->voc_shift, nb); s_cat(val, cap, nb); *pct = (m->voc_shift + 12) * 100 / 24;
+        }
+        break;
+    }
+    case PG_LOOK:
+        if (k == 0) { *lbl = "HEADS"; s_copy(val, cap, HEADS_NAME[set.heads]); *pct = set.heads * 100 / (HEADS_N - 1); }
+        else if (k == 1) { *lbl = "COLOR"; s_copy(val, cap, mgfx_palette_name(pr->palette)); *pct = pr->palette * 100 / (MGFX_NPALS - 1); }
+        else if (k == 2) { *lbl = "LAYOUT"; s_copy(val, cap, mgfx_layout_name(pr->layout)); *pct = pr->layout * 100; }
+        break;
+    case PG_TRACK:
+        if (k == 0) {
+            *lbl = "TEMPO"; s_int(seq.bpm, nb); s_copy(val, cap, nb);
+            *pct = ((int32_t)seq.bpm - (int32_t)SEQ_BPM_MIN) * 100 / (int32_t)(SEQ_BPM_MAX - SEQ_BPM_MIN);
+        } else if (k == 1) {
+            *lbl = "QUANT"; s_copy(val, cap, QUANT_NAME[seq.quant]); *pct = (int32_t)seq.quant * 100 / (SEQ_NQ - 1);
+        } else if (k == 2) {
+            *lbl = "LOOP"; s_copy(val, cap, seq.loop ? "ON" : "OFF"); *pct = seq.loop ? 100 : 0;
+        } else {
+            *lbl = "CLICK"; s_copy(val, cap, seq.click ? "ON" : "OFF"); *pct = seq.click ? 100 : 0;
+        }
+        break;
     default:
         break;
     }
@@ -643,8 +1129,12 @@ static void update_lights(uint32_t btn, uint32_t held_keys)
 
     /* Active page button bright; SAVE bright if dirty; PLAY green when Hold latched. */
     lit_btn |= (1u << PAGE_BTN[ui.page]);
-    if (set_dirty) lit_btn |= (1u << B_SAVE);
-    if (harm.hold) lit_btn |= LED_PLAY_GREEN;
+    if (set_dirty || seq_dirty) lit_btn |= (1u << B_SAVE);
+    if (ui.trk_state == SEQ_PLAY) lit_btn |= LED_PLAY_GREEN;
+    else if (harm.hold) lit_btn |= (1u << B_PLAY);
+    if (ui.trk_state == SEQ_REC ||
+        ((ui.trk_state == SEQ_ARMED || ui.trk_state == SEQ_COUNT) && (plat_ms() & 256u)))
+        lit_btn |= (1u << B_REC);       /* blinks until the take starts */
     if (cur_p()->mode == HARM_MODE_POLY) lit_btn |= (1u << B_SEL);
     if (set.octave < 0) lit_btn |= (1u << B_OCTDN);
     if (set.octave > 0) lit_btn |= (1u << B_OCTUP);
@@ -654,18 +1144,18 @@ static void update_lights(uint32_t btn, uint32_t held_keys)
     dim_btn = ((1u << NB) - 1u) & ~lit_btn;
 
     /* Show auto-harmonized chord tones softly across the 27 white/black key LEDs! */
-    if (harm.out.gate_mask) {
+    if (sung_gates()) {
         for (v = 0u; v < HARM_VOICES; v++) {
             int32_t n;
-            if (!((harm.out.gate_mask >> v) & 1u)) continue;
-            n = harm.out.notes[v];
+            if (!((sung_gates() >> v) & 1u)) continue;
+            n = ui.trk_on ? ui.trk.note[v] : harm.out.notes[v];
             if (n < 0) continue;
             /* Fold bass/low notes up an octave if outside visible range so user still sees the harmony tone. */
             while (n < base) n += 12;
             while (n >= base + NKEYS) n -= 12;
             if (n >= base && n < base + NKEYS) {
                 uint32_t bit = 1u << (uint32_t)(n - base);
-                if (v == 3u && harm.latched)
+                if (v == 3u && (harm.latched || ui.trk_on))
                     lit_keys |= bit;
                 else if (!(lit_keys & bit))
                     dim_keys |= bit;
@@ -724,8 +1214,12 @@ static void input(void)
         if (!(btn & bit) || (ui.btn & bit))
             continue;
 
-        for (pg = 0; pg < NPAGES; pg++) {
+        for (pg = 0; pg < PG_TRACK; pg++) {
             if (PAGE_BTN[pg] == k) {
+                /* ENV, FX and GLO have a second page: the same button again while the first shows. */
+                int two = pg == PG_VOICE ? PG_CHOIR : pg == PG_SPACE ? PG_VOC : pg == PG_TOUCH ? PG_LOOK : pg;
+                if (two != pg && ui.page == pg)
+                    pg = two;
                 ui.page = (uint8_t)pg;
                 ui.hud_until = now + 2600u;
                 ui.last_knob = -1;
@@ -733,7 +1227,7 @@ static void input(void)
                 break;
             }
         }
-        if (pg < NPAGES)
+        if (pg != PG_TRACK)
             continue;
 
         if (k == B_OCTDN || k == B_OCTUP) {
@@ -750,9 +1244,22 @@ static void input(void)
                 dirty_audio = 1;
             }
         } else if (k == B_PLAY) {
-            harm_set_hold(&harm, (uint8_t)!harm.hold);
-            app_say("HOLD", harm.hold ? "ON" : "OFF");
-            dirty_audio = 1;
+            /* Ending a take or a playback must be on time: at the press. Idle: tap = play, hold = drone. */
+            uint8_t st = seq.state;
+            if (st == SEQ_REC) {
+                track_feed();
+                track_finish(1, 0);
+            } else if (st != SEQ_IDLE) {
+                track_stop();
+                app_say(st == SEQ_PLAY ? "STOP" : "REC", st == SEQ_PLAY ? "" : "CANCELLED");
+            } else {
+                ui.play_t = now ? now : 1u;
+            }
+        } else if (k == B_SEQ && !harm.out.gate_mask) {
+            ui.page = PG_TRACK;         /* nothing held to re-harmonize: the track's page */
+            ui.hud_until = now + 2600u;
+            ui.last_knob = -1;
+            if (ann_on()) ann_say(PAGE_NAME[PG_TRACK], 0, ANN_NOW);
         } else if (k == B_SEQ) {
             ui.last_reharm_ok = harm_reharmonize(&harm);
             if (ui.last_reharm_ok) {
@@ -761,16 +1268,68 @@ static void input(void)
                 dirty_audio = 1;
             }
         } else if (k == B_REC) {
-            pr->palette = (uint8_t)((pr->palette + 1u) % MGFX_NPALS);
-            mgfx_set_style(&mgfx, pr->layout, pr->palette);
-            set_dirty = 1u;
-            app_say("STAGE", mgfx_palette_name(pr->palette));
+            ui.rec_t = now ? now : 1u;
+            ui.rec_told = 0u;
+            uint8_t st = seq.state;
+            if (st == SEQ_REC) {
+                track_feed();
+                track_finish(0, 0);
+            } else if (st == SEQ_ARMED || st == SEQ_COUNT) {
+                track_stop();
+                app_say("REC", "CANCELLED");
+            } else {
+                uint32_t f = plat_lock();
+                seq_arm(&seq);
+                plat_unlock(f);
+                app_say("REC", seq.click ? "COUNT IN" : "WAITS FOR A NOTE");
+                track_feed();           /* a note already held starts the take now */
+            }
         } else if (k == B_SEL) {
             ui.sel_t = now ? now : 1u;
         } else if (k == B_ARP) {
             ui.arp_t = now ? now : 1u;
         } else if (k == B_SAVE) {
             ui.save_t = now ? now : 1u;
+        }
+    }
+
+    /* REC held 0.9 s: the track is deleted (from the flash too at the next SAVE; until then a power-off brings the saved
+     * one back). The press itself armed a take or ended one; a take a note started meanwhile is left alone. */
+    if (ui.rec_t) {
+        if (!((btn >> B_REC) & 1u) || seq.state == SEQ_REC || !seq.n) {
+            ui.rec_t = 0u;
+        } else if (now - ui.rec_t >= 900u) {
+            uint32_t f = plat_lock();
+            ui.rec_t = 0u;
+            seq_clear(&seq);
+            vrec_n = 0u;
+            plat_unlock(f);
+            seq_dirty = 1u;
+            vrec_dirty = 1u;
+            app_say("TRACK", "DELETED");
+        } else if (now - ui.rec_t >= 350u && !ui.rec_told) {
+            ui.rec_told = 1u;
+            app_say("HOLD TO", "DELETE");
+        }
+    }
+
+    /* PLAY with the track stopped: short = play it, hold 0.6 s = Hold / Drone latch. */
+    if (ui.play_t) {
+        if ((btn >> B_PLAY) & 1u) {
+            if (now - ui.play_t >= 600u) {
+                ui.play_t = 0u;
+                harm_set_hold(&harm, (uint8_t)!harm.hold);
+                app_say("HOLD", harm.hold ? "ON" : "OFF");
+                dirty_audio = 1;
+            }
+        } else {
+            uint32_t f;
+            int ok;
+            ui.play_t = 0u;
+            f = plat_lock();
+            ok = seq_play(&seq);
+            plat_unlock(f);
+            app_say(ok ? "PLAY" : "NO TRACK", ok ? "" : "PRESS REC");
         }
     }
 
@@ -795,25 +1354,24 @@ static void input(void)
         }
     }
 
-    /* Long/short press: ARP (short = active mouths 4->3->2->1->4, hold 0.6s = Layout STAGE/QUARTET). */
+    /* Long/short press: ARP (short = who sings, hold 0.6s = next look: palettes, then layout). */
     if (ui.arp_t) {
         if ((btn >> B_ARP) & 1u) {
             if (now - ui.arp_t >= 600u) {
                 ui.arp_t = 0u;
-                pr->layout = (uint8_t)((pr->layout + 1u) % MGFX_NLAYOUTS);
+                pr->palette = (uint8_t)((pr->palette + 1u) % MGFX_NPALS);
+                if (!pr->palette)
+                    pr->layout = (uint8_t)((pr->layout + 1u) % MGFX_NLAYOUTS);
                 mgfx_set_style(&mgfx, pr->layout, pr->palette);
                 set_dirty = 1u;
-                app_say("LAYOUT", mgfx_layout_name(pr->layout));
+                app_say(mgfx_layout_name(pr->layout), mgfx_palette_name(pr->palette));
             }
         } else {
-            char vt[4];
             ui.arp_t = 0u;
-            pr->voice_count = pr->voice_count <= 1u ? 4u : (uint8_t)(pr->voice_count - 1u);
-            set_dirty = 1u;
-            sync_harm_cfg();
-            s_int(pr->voice_count, vt);
-            app_say("MOUTHS", vt);
-            dirty_audio = 1;
+            ui.page = PG_CHOIR;
+            ui.hud_until = now + 5000u;
+            ui.last_knob = -1;
+            app_say("WHO SINGS?", "KNOBS 1-3");
         }
     }
 
@@ -823,6 +1381,7 @@ static void input(void)
             if (now - ui.save_t >= 1500u) {
                 ui.save_t = 0u;
                 set.presets[set.cur_preset] = FACTORY_PRESETS[set.cur_preset];
+                mix_default(cur_m(), cur_p()->voice_count);
                 set_dirty = 1u;
                 sync_harm_cfg();
                 mgfx_impulse(&mgfx, 0x0Fu, 0.7f);
@@ -831,7 +1390,11 @@ static void input(void)
             }
         } else {
             ui.save_t = 0u;
-            if (plat_store_save(OBJ_SETTINGS, &set, sizeof set) == 0) {
+            if (seq.state == SEQ_REC)
+                track_finish(0, 0);
+            if (seq_dirty)
+                track_stop();           /* the flash stops the sound for a moment: not in the middle of the loop */
+            if (plat_store_save(OBJ_SETTINGS, &set, sizeof set) == 0 && (!seq_dirty || track_save() == 0)) {
                 set_dirty = 0u;
                 app_say("SAVED", cur_p()->name);
             } else {
@@ -879,12 +1442,77 @@ static void input(void)
     ui.btn = btn;
     if (dirty_audio)
         publish_audio();
+    else
+        track_feed();                   /* a count-in ending under a held note */
+    track_look();
+    {
+        static uint8_t route;           /* the computer's sound is ours while the vocoder listens */
+        uint8_t want = (cur_m()->voc_mix && cur_m()->voc_src == VOC_SRC_MIC) ? 1u : 0u;
+        if (want != route) {
+            route = want;
+            plat_usb_audio_route(want);
+        }
+    }
     update_lights(btn, keys);
 }
 
 void app_input_only(void) { input(); }
 
 /* --------------------------------------------------------------- drawing --- */
+#define C_REC RGB(255, 72, 72)
+
+/* The track: a line along the top edge (its position), and its state at the bottom left. */
+static void draw_track_line(uint16_t accent)
+{
+    if (ui.trk_state == SEQ_PLAY && seq.len) {
+        cv_rect(0, 0, 240, 2, RGB(44, 48, 56));
+        cv_rect(0, 0, clamp((int32_t)(ui.trk_pos * 240u / seq.len), 1, 240), 2, accent);
+    } else if (ui.trk_state == SEQ_REC) {
+        cv_rect(0, 0, 240, 2, C_REC);
+    }
+}
+
+static void draw_track_chip(int32_t by, int32_t bh, uint32_t now, uint16_t accent)
+{
+    char t[24], nb[12];
+    uint32_t beat = ui.trk_pos / SEQ_PPQ;
+    uint16_t col = ui.trk_state == SEQ_PLAY ? accent : C_REC;
+    int32_t w;
+    switch (ui.trk_state) {
+    case SEQ_ARMED: s_copy(t, sizeof(t), "REC READY"); break;
+    case SEQ_COUNT: s_copy(t, sizeof(t), "REC IN "); s_int(4 - (int32_t)beat, nb); s_cat(t, sizeof(t), nb); break;
+    case SEQ_REC:
+    case SEQ_PLAY:
+        s_copy(t, sizeof(t), ui.trk_state == SEQ_REC ? "REC " : "PLAY ");
+        s_int((int32_t)(beat / 4u) + 1, nb); s_cat(t, sizeof(t), nb); s_cat(t, sizeof(t), ".");
+        s_int((int32_t)(beat % 4u) + 1, nb); s_cat(t, sizeof(t), nb);
+        break;
+    default: return;
+    }
+    w = text_w(&FONT_XS, t);
+    mgfx_darken_rect(cv_px, by, bh, 5, 218, w + 22, 17, 6, 8, 12, 160, 1);
+    if (ui.trk_state != SEQ_ARMED || (now & 256u))
+        cv_rect(10, 223 - by, 7, 7, col);
+    cv_text(21, 219 - by, &FONT_XS, t, col);
+}
+
+/* The vocoder: where its voice comes from, and how loud, under the badge at the top right. */
+static void draw_voc_chip(int32_t by, int32_t bh, uint16_t accent)
+{
+    const choir_mix_t *m = cur_m();
+    const char *t;
+    int32_t w, lv;
+    if (!m->voc_mix)
+        return;
+    t = m->voc_src == VOC_SRC_ROBOT ? "ROBOT" : mic_live ? "MIC" : "NO MIC";
+    w = text_w(&FONT_XS, t);
+    mgfx_darken_rect(cv_px, by, bh, 235 - (w + 44), 24, w + 44, 17, 6, 8, 12, 142, 1);
+    cv_text(235 - w - 39, 25, &FONT_XS, t, m->voc_src == VOC_SRC_MIC && !mic_live ? C_REC : RGB(188, 196, 206));
+    cv_rect(202, 31, 28, 3, RGB(58, 64, 74));
+    lv = clamp((int32_t)(dsp.voc.level * 28.0f), 0, 28);
+    if (lv) cv_rect(202, 31, lv, 3, accent);
+}
+
 static void draw_top_overlay(int32_t by, int32_t bh, uint32_t now, uint16_t accent)
 {
     const choir_preset_t *pr = cur_p();
@@ -912,10 +1540,18 @@ static void draw_top_overlay(int32_t by, int32_t bh, uint32_t now, uint16_t acce
     }
 
     /* Minimal chord / title pill (top-left). */
+    char cname[12];
     const char *ltxt = (harm.out.gate_mask && pr->mode == HARM_MODE_CHOIR)
                        ? harm.out.chord_name
-                       : (harm.out.gate_mask ? "POLY" : APP_NAME);
-    uint16_t lcol = harm.out.gate_mask ? accent : RGB(190, 198, 206);
+                       : (sung_gates() ? "POLY" : APP_NAME);
+    uint16_t lcol = sung_gates() ? accent : RGB(190, 198, 206);
+    if (ui.trk_on && sung_gates() && ui.trk.chord != SEQ_NO_CHORD) {
+        harm_chord_t c;
+        c.root = (int8_t)(ui.trk.chord >> 4);
+        c.qual = (uint8_t)(ui.trk.chord & 15u);
+        harm_format_chord(c, cname, sizeof(cname));
+        ltxt = cname;
+    }
     int32_t lw = text_w(&FONT_B, ltxt);
     mgfx_darken_rect(cv_px, by, bh, 5, 4, lw + 12, 20, 6, 8, 12, 138, 1);
     cv_text(11, 5, &FONT_B, ltxt, lcol);
@@ -961,7 +1597,8 @@ static void draw_bottom_overlay(int32_t by, int32_t bh, uint32_t now, uint16_t a
 
     if (!show_hud) {
         /* Tiny unobtrusive bottom-right vowel chip when playing fullscreen mouths. */
-        if (harm.out.gate_mask || pr->voice_count < 4u) {
+        draw_track_chip(by, bh, now, accent);
+        if (sung_gates() || pr->voice_count < 4u) {
             char chip[14];
             char nb[4];
             int32_t cw;
@@ -990,8 +1627,14 @@ static void draw_bottom_overlay(int32_t by, int32_t bh, uint32_t now, uint16_t a
 
     /* Deck header: page name, 6 tiny page dots, preset number & name. */
     cv_text(8, ly + 3, &FONT_XS, PAGE_NAME[ui.page], accent);
-    for (i = 0; i < NPAGES; i++)
-        cv_rect(76 + i * 7, ly + 8, 4, 4, i == ui.page ? accent : RGB(68, 74, 84));
+    if (ui.page == PG_VOICE || ui.page == PG_SPACE || ui.page == PG_TOUCH) {
+        /* there is more behind the same button: say so */
+        const char *more = ui.page == PG_VOICE ? "ENV AGAIN: CHOIR" : ui.page == PG_SPACE ? "FX AGAIN: VOCODER" : "GLO AGAIN: LOOK";
+        cv_text(52, ly + 5, &FONT_T, more, C_WHITE);
+    } else {
+        for (i = 0; i < NPAGES; i++)
+            cv_rect(68 + i * 7, ly + 8, 4, 4, i == ui.page ? accent : RGB(68, 74, 84));
+    }
     s_int(set.cur_preset + 1, nb);
     s_copy(ptag, sizeof(ptag), nb);
     s_cat(ptag, sizeof(ptag), " ");
@@ -1034,6 +1677,8 @@ static void draw_frame(uint32_t now)
     cv_w = 240u; cv_h = 120u; cv_oy = 0; cv_y0 = 0; cv_y1 = 120;
     mgfx_render_band(&mgfx, cv_px, 0, 120, 1);
     draw_top_overlay(0, 120, now, accent);
+    draw_track_line(accent);
+    draw_voc_chip(0, 120, accent);
     cv_blit(0, 0);
 
     /* Strip 1: bottom half (y = 120..239) — CPU draws while top DMA may still transfer?
@@ -1101,6 +1746,27 @@ int app_expect(const char *what, int *got)
     else if (!strcmp(what, "vel"))    *got = (int)ui.vel[ui.last_key];
     else if (!strcmp(what, "prs"))    *got = (int)ui.prs[ui.last_key];
     else if (!strcmp(what, "open_pct")) *got = (int)(mgfx.m[3].open.pos * 100.0f);
+    else if (!strcmp(what, "men"))    *got = (int)cur_m()->men;
+    else if (!strcmp(what, "women"))  *got = (int)cur_m()->women;
+    else if (!strcmp(what, "kids"))   *got = (int)cur_m()->kids;
+    else if (!strcmp(what, "vrec"))   *got = (int)vrec_n;
+    else if (!strcmp(what, "voc_play")) *got = (int)dsp.voc.play;
+    else if (!strcmp(what, "voc_level")) *got = (int)(dsp.voc.level * 100.0f);
+    else if (!strcmp(what, "voc"))    *got = (int)cur_m()->voc_mix;
+    else if (!strcmp(what, "mic"))    *got = (int)mic_live;
+    else if (!strcmp(what, "heads"))  *got = (int)mgfx.heads;
+    else if (!strcmp(what, "bass"))   *got = (int)dsp.v[0].lag_note;
+    else if (!strcmp(what, "seq"))    *got = (int)seq.state;
+    else if (!strcmp(what, "seq_n"))  *got = (int)seq.n;
+    else if (!strcmp(what, "seq_len"))*got = (int)seq.len;
+    else if (!strcmp(what, "seq_pos"))*got = (int)seq.pos;
+    else if (!strcmp(what, "seq_dirty")) *got = (int)seq_dirty;
+    else if (!strcmp(what, "bpm"))    *got = (int)seq.bpm;
+    else if (!strcmp(what, "quant"))  *got = (int)seq.quant;
+    else if (!strcmp(what, "sung"))   *got = (int)sung_gates();
+    else if (!strcmp(what, "sung_lead")) *got = (int)ui.trk.note[3];
+    else if (!strcmp(what, "sung_chord")) *got = (int)ui.trk.chord;
+    else if (!strcmp(what, "live_chord")) *got = (int)(((uint32_t)harm.out.chord.root << 4) | harm.out.chord.qual);
     else return 0;
     return 1;
 }

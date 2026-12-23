@@ -1,0 +1,122 @@
+# Men, women, children, the vocoder and the heads. (needs tests/out/speech.wav: any 44.1 kHz stereo speech)
+wait 850
+expect men 2
+expect women 2
+expect kids 0
+expect heads 0
+key 7 down 90 40
+wait 250
+shot ch_faces.png
+# ENV, then ENV again: who sings
+tap ENV
+wait 60
+expect page 2
+tap ENV
+wait 60
+expect page 7
+turn K3 2
+wait 60
+expect kids 2
+expect men 1
+expect women 1
+expect mouths 4
+wait 300
+shot ch_choir.png
+turn K3 2
+wait 60
+expect kids 4
+expect men 0
+expect bass 53
+turn K3 -9
+wait 60
+expect kids 1
+expect mouths 1
+turn K1 2
+turn K2 1
+wait 60
+expect mouths 4
+expect men 2
+expect kids 1
+# FX, FX: the vocoder, first without a microphone, then with a voice
+tap FX
+wait 60
+tap FX
+wait 60
+expect page 8
+turn K1 20
+wait 100
+expect voc 100
+expect heads 1
+expect mic 0
+wait 900
+shot ch_nomic.png
+usb_play speech.wav
+wav ch_voc.wav
+wait 1800
+expect mic 1
+shot ch_robots.png
+wait 3000
+wavstop
+usb_play off
+wait 1500
+expect mic 0
+# REC keeps the voice with the chords; the loop then says it without a microphone, also after a power-off
+key 7 up
+wait 300
+usb_play speech.wav
+tap REC
+key 7 down 90 40
+wait 1500
+key 7 up
+key 11 down 90 40
+wait 1500
+tap PLAY
+key 11 up
+usb_play off
+wait 200
+expect seq 4
+expect vrec >200
+expect voc_play 1
+wav ch_loop.wav
+wait 6000
+wavstop
+key 7 down 90 40
+wait 100
+expect voc_play 0
+key 7 up
+wait 100
+expect voc_play 1
+tap PLAY
+wait 60
+tap SAVE
+wait 200
+reboot
+wait 850
+expect vrec >200
+tap PLAY
+wait 300
+expect voc_play 1
+expect voc_level >5
+tap PLAY
+key 7 down 90 40
+wait 60
+# GLO, GLO: the look; saved, there after a power-off
+tap GLO
+wait 60
+tap GLO
+wait 60
+expect page 9
+turn K1 1
+wait 60
+expect heads 0
+shot ch_look.png
+key 7 up
+tap SAVE
+wait 100
+expect dirty 0
+reboot
+wait 850
+expect men 2
+expect kids 1
+expect voc 100
+expect heads 0
