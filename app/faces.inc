@@ -49,7 +49,7 @@ static float face_pixel(const mgfx_state_t *g, const mgfx_pal_t *pal, const mgfx
     const uint32_t kind = p->kind;
     const float ax = fm_fabsf(px);
     /* most of the box around a head is stage: leave at once */
-    if ((px * px) * (1.0f / (75.0f * 75.0f)) + (py * py) * (1.0f / (84.0f * 84.0f)) > 1.0f)
+    if (px * px + py * py > 97.0f * 97.0f || (py < -20.0f && px * px + py * py > 80.0f * 80.0f))
         return 0.0f;
     float ry = py < 0.0f ? p->fry : p->fchin, taper, rx, head, a = 0.0f, hy = py / ry, line, h;
     int32_t cr = 0, cg = 0, cb = 0, tr, tg, tb;
