@@ -11,5 +11,6 @@
   "play": "https://svlachos91-max.github.io/VOXBORG/play/",
   "image": "docs/img/screen-singing.png",
   "color": "#F8B294",
-  "sounds": "none"
+  "sounds": "none",
+  "verify": "hub-287dca55"
 }
