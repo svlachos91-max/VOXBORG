@@ -21,11 +21,32 @@ By Stéphane Vlachos (M00NΔ@RK). VOXBORG is a modified version of [CHOIR-1](htt
 
 **On an FM-1:** download `voxborg-X.Y.Z.fwsc` from the [releases](../../releases) and install it with an FM-1 package installer.
 
-Version 0.7.0 was tested on a real FM-1: installed over RemoteFM1, played, saved, and replaced by RemoteFM1 again.
+Version 0.7.0 was tested on a real FM-1: installed from the official V15, played, saved, reloaded after a power cycle, and replaced by RemoteFM1.
 
 > **Back up first.** VOXBORG does not read projects, voices or samples of other firmwares, and it writes its own data (settings, the loop and its voice) in the flash area where they keep theirs. Saving a loop can overwrite them.
 
-On an FM-1 the vocoder listens to what the computer plays to it over USB. Use headphones with a microphone, or it hears the choir itself.
+## Good to know
+
+Neither of these is a bug in VOXBORG.
+
+### The vocoder shows a red "NO MIC"
+
+The FM-1 has no built-in microphone. A red `NO MIC` only means that no sound is coming in: the vocoder needs an audio input, and until it gets one the talking robot speaks instead. To record your voice with `REC`, have the sound coming in first.
+
+- **From a computer:** connect the FM-1 over USB and choose **FM-1** or **Felucca** (the name can vary) as the computer's sound output. Play something with speech: `NO MIC` becomes `MIC`. It comes back about a second after the sound stops.
+- **With your own voice:** the computer has to send its microphone to that output. Use headphones, or the microphone hears the choir too.
+- **In RemoteFM1:** turn on "Audio input" and allow the microphone.
+- **Without any input:** on the Vocoder page (`FX` twice), turn K2 to `ROBOT`.
+
+### The install stays at "UPDATING 0%"
+
+The FM-1 has restarted in update mode and is waiting, but the browser has not found it again over USB. Nothing is broken:
+
+1. Leave the FM-1 on. Unplug the USB cable, wait 5 seconds, plug it back in.
+2. Close every other page or program that uses the FM-1 or MIDI, then reload the installer page.
+3. Choose **the same `.fwsc` file** again and start the install. It finishes the write.
+
+Then leave the cable in until the installer says it is done.
 
 ## Controls
 
