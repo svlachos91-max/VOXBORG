@@ -23,14 +23,15 @@ enum {
     PG_VOC = 8,  /* FX again */
     PG_LOOK = 9, /* GLO again */
     PG_EQ = 10,  /* FX a third time */
-    NPAGES = 11
+    PG_CHOP = 11,/* SEQ again */
+    NPAGES = 12
 };
 
 static const char *const PAGE_NAME[NPAGES] = {
-    "SING", "HARMONY", "VOICE", "VIBRATO", "SPACE", "TOUCH", "TRACK", "CHOIR", "VOCODER", "LOOK", "VOICE EQ"
+    "SING", "HARMONY", "VOICE", "VIBRATO", "SPACE", "TOUCH", "TRACK", "CHOIR", "VOCODER", "LOOK", "VOICE EQ", "SAMPLE"
 };
 static const uint8_t PAGE_BTN[NPAGES] = {
-    B_HOME, B_EDIT, B_ENV, B_LFO, B_FX, B_GLO, B_SEQ, B_ARP, B_FX, B_GLO, B_FX
+    B_HOME, B_EDIT, B_ENV, B_LFO, B_FX, B_GLO, B_SEQ, B_ARP, B_FX, B_GLO, B_FX, B_SEQ
 };
 static const char *const PRS_TGT_NAME[PRS_NTGTS] = {
     "OPEN", "VOWEL", "VIB", "PITCH", "BOTH"
@@ -561,6 +562,8 @@ static void vrec_load(void)
     vrec_n = h.n;
 }
 
+#include "chop.inc"
+
 static int track_save(void)
 {
     uint32_t p;
@@ -641,6 +644,8 @@ void app_render(int32_t *lr, uint32_t n, uint32_t master_q12)
         uint32_t at = seq.pos / vrec_ft, nv = vrec_n;
         voc_play(&dsp.voc, at < nv ? vrec[at] : 0, at + 1u < nv ? vrec[at + 1u] : 0,
                  (float)(seq.pos - at * vrec_ft) / (float)vrec_ft);
+    } else if (!track && chop_on()) {
+        chop_play(&dsp.voc, n);
     } else {
         voc_live(&dsp.voc);
     }
@@ -778,6 +783,7 @@ void app_init(void)
     settings_load();
     (void)seq_unpack(&seq, track_get, seq_io);
     vrec_load();
+    chop_load();
     harm_init(&harm, 0x2026C401u);
     cdsp_init(&dsp, &dsp_pool, 0x2026C401u);
     mgfx_init(&mgfx);
@@ -840,6 +846,7 @@ static void poll_midi(void)
 
         if (hi == 0x90u && d2 > 0u) {
             harm_note_on(&harm, (int32_t)d1, scale_vel(d2));
+            chop_trig++;
             mgfx_impulse(&mgfx, harm.out.gate_mask, 0.55f + 0.45f * ((float)d2 * (1.0f / 127.0f)));
             dirty_audio = 1;
         } else if (hi == 0x80u || (hi == 0x90u && d2 == 0u)) {
@@ -905,6 +912,17 @@ static void poll_midi(void)
 static uint8_t step_u8(uint8_t cur, int32_t d, int32_t lo, int32_t hi, int32_t mul)
 {
     return (uint8_t)clamp((int32_t)cur + d * mul, lo, hi);
+}
+
+static void chop_mode(int32_t m)
+{
+    chop.mode = (uint8_t)clamp(m, 0, CHOP_NMODES - 1);
+    chop_dirty = 1u;
+    if (chop.mode && !cur_m()->voc_mix) {           /* it is the vocoder that says it */
+        cur_m()->voc_mix = 100u;
+        set_dirty = 1u;
+        look_heads();
+    }
 }
 
 static void knob_edit(int k, int32_t d)
@@ -987,6 +1005,19 @@ static void knob_edit(int k, int32_t d)
         else m->voc_shift = (int8_t)clamp(m->voc_shift + d, -12, 12);
         look_heads();
         break;
+    }
+    case PG_CHOP: {
+        static uint32_t t0;             /* START and LENGTH: a hundredth of a second a step, faster when turned faster */
+        const uint32_t ago = (uint32_t)now - t0;
+        const int32_t fast = d * (ago < 45u ? 8 : ago < 110u ? 3 : 1);
+        if (k < 2) t0 = (uint32_t)now;
+        if (k == 2) chop_mode(chop.mode + (d > 0 ? 1 : -1));
+        else if (k == 3) { chop.speed = step_u8(chop.speed, d, 25, 200, 5); chop_dirty = 1u; }
+        else if (!vrec_n) app_say("NO VOICE", "IN THE TRACK");
+        else if (k == 0) chop_take((int32_t)chop.start + fast, chop.n ? chop.n : 40);
+        else chop_take((int32_t)chop.start, (int32_t)chop.n + fast);
+        publish_audio();
+        return;
     }
     case PG_EQ:
         cur_eq()[k] = (int8_t)clamp(cur_eq()[k] + d, -VOC_EQ_MAX, VOC_EQ_MAX);
@@ -1124,6 +1155,19 @@ static void knob_info(int page, int k, const char **lbl, char *val, uint32_t cap
         }
         break;
     }
+    case PG_CHOP:
+        if (k < 2) {
+            const uint32_t cs = (k ? (uint32_t)chop.n : chop.start) * chop.spf / 441u;      /* hundredths of a second */
+            *lbl = k ? "LENGTH" : "START";
+            s_int((int32_t)(cs / 100u), nb); s_copy(val, cap, nb); s_cat(val, cap, cs % 100u < 10u ? ".0" : ".");
+            s_int((int32_t)(cs % 100u), nb); s_cat(val, cap, nb); s_cat(val, cap, " s");
+            *pct = k ? (int32_t)chop.n * 100 / (int32_t)CHOP_MAX : vrec_n ? (int32_t)(chop.start * 100u / vrec_n) : 0;
+        } else if (k == 2) {
+            *lbl = "MODE"; s_copy(val, cap, CHOP_NAME[chop.mode]); *pct = chop.mode * 100 / (CHOP_NMODES - 1);
+        } else {
+            *lbl = "SPEED"; s_int(chop.speed, nb); s_copy(val, cap, nb); s_cat(val, cap, "%"); *pct = (chop.speed - 25) * 100 / 175;
+        }
+        break;
     case PG_EQ: {
         static const char *const EQ_NAME[VOC_EQS] = {"LOW", "LOW MID", "HIGH MID", "HIGH"};
         const int32_t db = cur_eq()[k];
@@ -1166,7 +1210,7 @@ static void update_lights(uint32_t btn, uint32_t held_keys)
 
     /* Active page button bright; SAVE bright if dirty; PLAY green when Hold latched. */
     lit_btn |= (1u << PAGE_BTN[ui.page]);
-    if (set_dirty || seq_dirty) lit_btn |= (1u << B_SAVE);
+    if (set_dirty || seq_dirty || chop_dirty) lit_btn |= (1u << B_SAVE);
     if (ui.trk_state == SEQ_PLAY) lit_btn |= LED_PLAY_GREEN;
     else if (harm.hold) lit_btn |= (1u << B_PLAY);
     if (ui.trk_state == SEQ_REC ||
@@ -1226,6 +1270,7 @@ static void input(void)
             ui.prs[k] = touch_pressure(k);
             ui.last_key = (int32_t)k;
             harm_note_on(&harm, note, sv);
+            chop_trig++;
             mgfx_impulse(&mgfx, harm.out.gate_mask, 0.45f + 0.55f * ((float)rv * (1.0f / 127.0f)));
             plat_midi_send(0x09u | (0x90u << 8) | ((uint32_t)note << 16) | ((uint32_t)rv << 24), TO_USB);
             dirty_audio = 1;
@@ -1295,10 +1340,18 @@ static void input(void)
                 ui.play_t = now ? now : 1u;
             }
         } else if (k == B_SEQ && !harm.out.gate_mask) {
-            ui.page = PG_TRACK;         /* nothing held to re-harmonize: the track's page */
+            /* nothing held to re-harmonize: the track's page, then the sample's, where it finds the next syllable */
+            const uint8_t was = ui.page;
+            ui.page = was == PG_TRACK || was == PG_CHOP ? PG_CHOP : PG_TRACK;
+            if (was == PG_CHOP) {
+                if (!chop_next(chop.n ? chop.start + chop.n : 0u)) app_say("NO VOICE", "IN THE TRACK");
+            } else if (ui.page == PG_CHOP && !chop.n && chop_next(0u)) {
+                chop_mode(CHOP_HOLD);
+                dirty_audio = 1;
+            }
             ui.hud_until = now + 2600u;
             ui.last_knob = -1;
-            if (ann_on()) ann_say(PAGE_NAME[PG_TRACK], 0, ANN_NOW);
+            if (ann_on()) ann_say(PAGE_NAME[ui.page], 0, ANN_NOW);
         } else if (k == B_SEQ) {
             ui.last_reharm_ok = harm_reharmonize(&harm);
             if (ui.last_reharm_ok) {
@@ -1432,9 +1485,10 @@ static void input(void)
             ui.save_t = 0u;
             if (seq.state == SEQ_REC)
                 track_finish(0, 0);
-            if (seq_dirty)
+            if (seq_dirty || chop_dirty)
                 track_stop();           /* the flash stops the sound for a moment: not in the middle of the loop */
-            if (plat_store_save(OBJ_SETTINGS, &set, sizeof set) == 0 && (!seq_dirty || track_save() == 0)) {
+            if (plat_store_save(OBJ_SETTINGS, &set, sizeof set) == 0 && (!seq_dirty || track_save() == 0)
+                && (!chop_dirty || chop_store() == 0)) {
                 set_dirty = 0u;
                 app_say("SAVED", cur_p()->name);
             } else {
@@ -1544,10 +1598,10 @@ static void draw_voc_chip(int32_t by, int32_t bh, uint16_t accent)
     int32_t w, lv;
     if (!m->voc_mix)
         return;
-    t = m->voc_src == VOC_SRC_ROBOT ? "ROBOT" : mic_live ? MIC_NAME : "NO " MIC_NAME;
+    t = chop_on() && !ui.trk_on ? "SAMPLE" : m->voc_src == VOC_SRC_ROBOT ? "ROBOT" : mic_live ? MIC_NAME : "NO " MIC_NAME;
     w = text_w(&FONT_XS, t);
     mgfx_darken_rect(cv_px, by, bh, 235 - (w + 44), 24, w + 44, 17, 6, 8, 12, 142, 1);
-    cv_text(235 - w - 39, 25, &FONT_XS, t, m->voc_src == VOC_SRC_MIC && !mic_live ? C_REC : RGB(188, 196, 206));
+    cv_text(235 - w - 39, 25, &FONT_XS, t, m->voc_src == VOC_SRC_MIC && !mic_live && t[0] == 'N' ? C_REC : RGB(188, 196, 206));
     cv_rect(202, 31, 28, 3, RGB(58, 64, 74));
     lv = clamp((int32_t)(dsp.voc.level * 28.0f), 0, 28);
     if (lv) cv_rect(202, 31, lv, 3, accent);
@@ -1612,6 +1666,8 @@ static void draw_top_overlay(int32_t by, int32_t bh, uint32_t now, uint16_t acce
     cv_text(235 - rw - 5, 6, &FONT_XS, rbuf, harm.hold ? RGB(130, 240, 162) : RGB(188, 196, 206));
 }
 
+#include "chop_ui.inc"
+
 /* The equalizer over the deck: what each of the 16 bands says now, and the curve of the four knobs across them. */
 static void draw_eq(int32_t by, int32_t bh, uint32_t now, uint16_t accent)
 {
@@ -1646,7 +1702,7 @@ static void draw_eq(int32_t by, int32_t bh, uint32_t now, uint16_t accent)
 static void draw_bottom_overlay(int32_t by, int32_t bh, uint32_t now, uint16_t accent)
 {
     const choir_preset_t *pr = cur_p();
-    int show_hud = (ui.hud_until && now < ui.hud_until) || ui.page == PG_EQ;     /* the equalizer stays: it is a meter too */
+    int show_hud = (ui.hud_until && now < ui.hud_until) || ui.page == PG_EQ || ui.page == PG_CHOP;       /* these two stay */
     int show_vow = (!show_hud && ui.vowel_until && now < ui.vowel_until);
 
     if (show_vow) {
@@ -1698,10 +1754,12 @@ static void draw_bottom_overlay(int32_t by, int32_t bh, uint32_t now, uint16_t a
 
     /* Deck header: page name, 6 tiny page dots, preset number & name. */
     cv_text(8, ly + 3, &FONT_XS, PAGE_NAME[ui.page], accent);
-    if (ui.page == PG_VOICE || ui.page == PG_SPACE || ui.page == PG_TOUCH || ui.page == PG_VOC) {
+    if (ui.page == PG_VOICE || ui.page == PG_SPACE || ui.page == PG_TOUCH || ui.page == PG_VOC
+        || ui.page == PG_TRACK || ui.page == PG_CHOP) {
         /* there is more behind the same button: say so */
         const char *more = ui.page == PG_VOICE ? "ENV AGAIN: CHOIR" : ui.page == PG_SPACE ? "FX AGAIN: VOCODER"
-                           : ui.page == PG_VOC ? "FX AGAIN: EQ" : "GLO AGAIN: LOOK";
+                           : ui.page == PG_VOC ? "FX AGAIN: EQ" : ui.page == PG_TRACK ? "SEQ AGAIN: SAMPLE"
+                           : ui.page == PG_CHOP ? "SEQ: NEXT SOUND" : "GLO AGAIN: LOOK";
         cv_text(ui.page == PG_VOC ? 66 : 52, ly + 5, &FONT_T, more, C_WHITE);
     } else {
         for (i = 0; i < NPAGES; i++)
@@ -1714,6 +1772,8 @@ static void draw_bottom_overlay(int32_t by, int32_t bh, uint32_t now, uint16_t a
     cv_text(233 - text_w(&FONT_XS, ptag), ly + 3, &FONT_XS, ptag, RGB(180, 188, 198));
     cv_rect(6, ly + 19, 228, 1, RGB(44, 48, 56));
 
+    if (ui.page == PG_CHOP)
+        draw_chop(by, bh, accent);
     if (ui.page == PG_EQ)
         draw_eq(by, bh, now, accent);
 
@@ -1833,6 +1893,9 @@ int app_expect(const char *what, int *got)
     else if (!strcmp(what, "voc_play")) *got = (int)dsp.voc.play;
     else if (!strcmp(what, "voc_level")) *got = (int)(dsp.voc.level * 100.0f);
     else if (!strcmp(what, "voc"))    *got = (int)cur_m()->voc_mix;
+    else if (!strcmp(what, "chop_n")) *got = (int)chop.n;
+    else if (!strcmp(what, "chop_at")) *got = (int)chop.start;
+    else if (!strcmp(what, "chop_mode")) *got = (int)chop.mode;
     else if (!strcmp(what, "eq_low")) *got = cur_eq()[0];
     else if (!strcmp(what, "eq_high")) *got = cur_eq()[3];
     else if (!strcmp(what, "mic"))    *got = (int)mic_live;
