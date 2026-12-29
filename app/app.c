@@ -251,6 +251,11 @@ static int32_t fold_note(int32_t note, int32_t lead, uint32_t slot, uint8_t kind
 /* --------------------------------------------------------- the microphone --- */
 /* RemoteFM1 hands the visitor's audio input over (host/rfm1.c: rfm1_audio_in); on an FM-1 it is what the computer plays
  * to it over USB (plat_usb_audio_in). */
+#ifdef PLAT_HOST
+#define MIC_NAME "MIC"
+#else
+#define MIC_NAME "USB"                  /* the FM-1 has no microphone of its own */
+#endif
 static float mic_buf[APP_BLOCK];
 static volatile uint8_t mic_live;       /* there is an input */
 #ifdef PLAT_RFM1
@@ -1088,7 +1093,7 @@ static void knob_info(int page, int k, const char **lbl, char *val, uint32_t cap
             if (m->voc_mix) { s_int(m->voc_mix, nb); s_copy(val, cap, nb); s_cat(val, cap, "%"); } else s_copy(val, cap, "OFF");
             *pct = m->voc_mix;
         } else if (k == 1) {
-            *lbl = "SOURCE"; s_copy(val, cap, m->voc_src == VOC_SRC_MIC ? "MIC" : "ROBOT"); *pct = m->voc_src ? 100 : 35;
+            *lbl = "SOURCE"; s_copy(val, cap, m->voc_src == VOC_SRC_MIC ? MIC_NAME : "ROBOT"); *pct = m->voc_src ? 100 : 35;
         } else if (k == 2) {
             *lbl = "LEVEL"; s_int(m->voc_level, nb); s_copy(val, cap, nb); s_cat(val, cap, "%"); *pct = m->voc_level;
         } else {
@@ -1505,7 +1510,7 @@ static void draw_voc_chip(int32_t by, int32_t bh, uint16_t accent)
     int32_t w, lv;
     if (!m->voc_mix)
         return;
-    t = m->voc_src == VOC_SRC_ROBOT ? "ROBOT" : mic_live ? "MIC" : "NO MIC";
+    t = m->voc_src == VOC_SRC_ROBOT ? "ROBOT" : mic_live ? MIC_NAME : "NO " MIC_NAME;
     w = text_w(&FONT_XS, t);
     mgfx_darken_rect(cv_px, by, bh, 235 - (w + 44), 24, w + 44, 17, 6, 8, 12, 142, 1);
     cv_text(235 - w - 39, 25, &FONT_XS, t, m->voc_src == VOC_SRC_MIC && !mic_live ? C_REC : RGB(188, 196, 206));

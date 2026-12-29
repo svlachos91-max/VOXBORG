@@ -75,6 +75,7 @@ typedef struct {
     float brow;           /* lift */
     float jaw;            /* opening 0..1 */
     float beat;           /* 0..1 how loud */
+    float lip_y0, lip_y1; /* the rows the lips and their shadows touch */
     uint8_t kind;
     /* Indexed by (x - x0) for x in [x0, x1). */
     float y_out_top[MGFX_MAX_SPAN];

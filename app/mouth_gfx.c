@@ -5,6 +5,13 @@
 #include "mouth_gfx.h"
 #include "fastmath.h"
 
+/* A square root is one instruction of WebAssembly (RemoteFM1 interprets it); elsewhere fastmath's. */
+#ifdef __wasm__
+#define g_sqrtf(x) __builtin_sqrtf(fm_maxf((x), 0.0f))
+#else
+#define g_sqrtf fm_sqrtf
+#endif
+
 typedef struct {
     const char *name;
     /* Background studio gradient (top center -> bottom / vignette edge) */
@@ -220,7 +227,7 @@ void mgfx_step(mgfx_state_t *g, const cdsp_voice_telem_t telem[MGFX_VOICES], flo
 
         /* Closed hum (str near 0) keeps lips nearly sealed even while humming loudly. */
         if (active > 0.01f)
-            tgt_open *= (0.12f + 0.88f * fm_sqrtf(str));
+            tgt_open *= (0.12f + 0.88f * g_sqrtf(str));
 
         float rest_w = 0.86f + 0.025f * breath;
         float tgt_w = rest_w * (1.0f - active) + (0.86f * (1.0f - str * 0.85f) + vw * (str * 0.85f)) * active;
@@ -396,6 +403,7 @@ void mgfx_prepare_frame(mgfx_state_t *g)
         float mouth_y = cy - open_dn * 0.14f;
 
         int32_t x;
+        float lo = mouth_y, hi = mouth_y;
         for (x = x0; x < x1; x++) {
             float nx = ((float)x - cx) * p->inv_rx;
             float u = fm_fabsf(nx);
@@ -414,7 +422,7 @@ void mgfx_prepare_frame(mgfx_state_t *g)
 
             float u_cl = u < 1.0f ? u : 1.0f;
             float base = 1.0f - u_cl * u_cl; /* smooth arch 1 -> 0 at corners */
-            float arch = fm_sqrtf(base);     /* fuller rounded side curve */
+            float arch = g_sqrtf(base);     /* fuller rounded side curve */
             /* Blend between smooth oval and plump round O-ring based on vowel rounding. */
             float cav_curve = base * (1.0f - 0.78f * rnd) + arch * (0.78f * rnd);
             float corner_y = mouth_y - smile * (u_cl * u_cl);
@@ -453,7 +461,7 @@ void mgfx_prepare_frame(mgfx_state_t *g)
             float tng_u = u / (0.76f + 0.16f * tng);
             float tng_dome = tng_u < 1.0f ? (1.0f - tng_u * tng_u) : 0.0f;
             float furrow = bell(u * 6.5f) * 1.4f * sc; /* center groove */
-            float tng_rise = p->open_px * (0.28f + 0.34f * tng) * fm_sqrtf(tng_dome) - furrow;
+            float tng_rise = p->open_px * (0.28f + 0.34f * tng) * g_sqrtf(tng_dome) - furrow;
             float y_tg = y_ib - fm_maxf(0.0f, tng_rise) + 1.5f * sc;
 
             p->y_out_top[idx] = y_ot;
@@ -463,7 +471,11 @@ void mgfx_prepare_frame(mgfx_state_t *g)
             p->y_teeth_top[idx] = y_tt;
             p->y_teeth_bot[idx] = y_tb;
             p->y_tongue[idx] = y_tg;
+            lo = fm_minf(lo, y_ot);
+            hi = fm_maxf(hi, y_ob);
         }
+        p->lip_y0 = lo - 13.0f * sc - 1.5f;
+        p->lip_y1 = hi + 10.0f * sc + 1.5f;
     }
 }
 
@@ -477,340 +489,387 @@ static inline void blend_rgb(int32_t *r, int32_t *g, int32_t *b,
     *b = (*b * ia + sb * ai) >> 8;
 }
 
-#include "faces.inc"
-
-void mgfx_render_band(const mgfx_state_t *g, uint16_t *dst, int32_t band_y, int32_t band_h, int swap_be)
+/* The lips, what is between them, and their shadows on the skin: over sr, sg, sb at (x, fy), u = |nx| < 1.18. */
+static void lips_pixel(const mgfx_pal_t *pal, const mgfx_prep_t *p, int32_t x, float fy, float nx,
+                       int32_t *pr, int32_t *pg, int32_t *pb)
 {
-    const mgfx_pal_t *pal = &PALS[g->palette < MGFX_NPALS ? g->palette : 0u];
-    int32_t y_end = band_y + band_h;
-    int32_t y, x;
-    uint32_t di;
+    const float aa_px = 1.35f, u = fm_fabsf(nx);
+    const int32_t idx = x - p->x0;
+    int32_t sr = *pr, sg = *pg, sb = *pb;
+    float y_ot = p->y_out_top[idx];
+    float y_it = p->y_in_top[idx];
+    float y_ib = p->y_in_bot[idx];
+    float y_ob = p->y_out_bot[idx];
 
-    if (band_h <= 0)
-        return;
+    /* Subtle philtrum indent above cupid's bow. */
+    if (fy < y_ot && fy > y_ot - 13.0f * p->scale && u < 0.24f) {
+        float pf = bell(u * 4.5f) * clamp01(1.0f - (y_ot - fy) / (13.0f * p->scale));
+        sr -= (int32_t)(pf * 16.0f);
+        sg -= (int32_t)(pf * 13.0f);
+        sb -= (int32_t)(pf * 11.0f);
+    }
 
-    /* 1. Paint smooth moody studio backdrop with radial spotlight vignette + 2x2 Bayer dither. */
-    static const int8_t BAYER2[4] = {-3, 2, 3, -2};
-    for (y = band_y; y < y_end; y++) {
-        uint16_t *row = dst + (uint32_t)(y - band_y) * MGFX_W;
-        int32_t ty = (y * 256) / MGFX_H;
-        int32_t br0 = pal->bg_top[0] + (((int32_t)pal->bg_bot[0] - pal->bg_top[0]) * ty >> 8);
-        int32_t bg0 = pal->bg_top[1] + (((int32_t)pal->bg_bot[1] - pal->bg_top[1]) * ty >> 8);
-        int32_t bb0 = pal->bg_top[2] + (((int32_t)pal->bg_bot[2] - pal->bg_top[2]) * ty >> 8);
-        int32_t dy = y - 108;
-        int32_t dy2 = dy * dy;
-        int32_t by = (y & 1) << 1;
+    /* Soft ambient-occlusion shadow under the plump lower lip (gives instant 3D pop!). */
+    if (fy >= y_ob && fy < y_ob + 10.0f * p->scale && u < 0.96f) {
+        float sh = (1.0f - (fy - y_ob) / (10.0f * p->scale)) * (1.0f - u * u);
+        float sf = 1.0f - sh * 0.36f;
+        sr = (int32_t)((float)sr * sf);
+        sg = (int32_t)((float)sg * sf);
+        sb = (int32_t)((float)sb * sf);
+    }
 
-        for (x = 0; x < MGFX_W; x++) {
-            int32_t dx = x - 120;
-            int32_t d2 = dx * dx + dy2;
-            int32_t glow = 256 - (d2 >> 7); /* radius ~180 px soft studio key pool */
-            if (glow < 0) glow = 0;
-            int32_t dth = BAYER2[by | (x & 1)];
-            int32_t r = br0 + (((int32_t)pal->bg_glow[0] - br0) * glow >> 9) + dth;
-            int32_t gv = bg0 + (((int32_t)pal->bg_glow[1] - bg0) * glow >> 9) + (dth >> 1);
-            int32_t b = bb0 + (((int32_t)pal->bg_glow[2] - bb0) * glow >> 9) + dth;
-            row[x] = pack565(r, gv, b, swap_be);
+    /* Cheek dimple crease hugging the outer mouth corners. */
+    if (u > 0.84f && u < 1.16f) {
+        float dy_c = fm_fabsf(fy - 0.5f * (y_it + y_ib));
+        float rad_c = 6.5f * p->scale;
+        if (dy_c < rad_c) {
+            float df = bell((u - 1.0f) * 6.0f) * (1.0f - dy_c / rad_c);
+            float sf = 1.0f - df * 0.38f;
+            sr = (int32_t)((float)sr * sf);
+            sg = (int32_t)((float)sg * sf);
+            sb = (int32_t)((float)sb * sf);
         }
     }
 
-    /* 2. Paint each floating elastic head + mouth back-to-front, clipped to [band_y, y_end). */
-    for (di = 0u; di < MGFX_VOICES; di++) {
-        uint32_t vi = DRAW_ORDER[di];
-        const mgfx_prep_t *p = &g->prep[vi];
-        int32_t ry0 = p->y0 > band_y ? p->y0 : band_y;
-        int32_t ry1 = p->y1 < y_end ? p->y1 : y_end;
-        if (ry0 >= ry1 || p->x0 >= p->x1)
-            continue;
+    /* Inside the outer lip envelope (with soft 1.35px anti-aliased vermilion edge). */
+    if (u < 1.04f && fy >= y_ot - aa_px && fy <= y_ob + aa_px) {
+        float corner_fade = u > 0.92f ? clamp01((1.03f - u) * 9.0f) : 1.0f;
+        float edge_top = clamp01((fy - (y_ot - aa_px)) / (aa_px * 1.4f));
+        float edge_bot = clamp01(((y_ob + aa_px) - fy) / (aa_px * 1.4f));
+        float lip_cov = fm_minf(edge_top, edge_bot) * corner_fade;
 
-        /* Slight illumination lift while this voice is actively singing! */
-        float lit_mul = p->depth * (0.92f + 0.14f * p->active_glow);
-        int32_t tr_off = SKIN_TINT[vi][0];
-        int32_t tg_off = SKIN_TINT[vi][1];
-        int32_t tb_off = SKIN_TINT[vi][2];
-        float aa_px = 1.35f;
-        /* Whose lips: a man's are close to his skin, a child's small and pink. */
-        mgfx_pal_t own = PALS[g->palette < MGFX_NPALS ? g->palette : 0u];
-        const mgfx_pal_t *pal = &own;
-        const int whole = g->heads != MGFX_HEAD_LIPS;
-        if (whole && p->kind != CDSP_WOMAN) {
-            int32_t w = p->kind == CDSP_MAN ? 150 : 90, q;
-            for (q = 0; q < 3; q++) {
-                own.lip_dk[q] = (uint8_t)((own.lip_dk[q] * (256 - w) + own.skin_sh[q] * w) >> 8);
-                own.lip_mid[q] = (uint8_t)((own.lip_mid[q] * (256 - w) + own.skin_mid[q] * w * 7 / 8) >> 8);
-                own.lip_hi[q] = (uint8_t)((own.lip_hi[q] * (256 - w) + own.skin_hi[q] * w * 7 / 8) >> 8);
+        int32_t mr = sr, mg = sg, mb = sb;
+        float cav_h = y_ib - y_it;
+
+        if (cav_h > 0.6f && fy > y_it && fy < y_ib && u < 0.90f) {
+            /* --- ORAL CAVITY (throat, teeth, wet tongue) --- */
+            float v_cav = (fy - y_it) / cav_h; /* 0 = under upper lip, 1 = above lower lip */
+            /* Deep crimson-black throat gradient (darkest toward upper-middle back). */
+            float depth_c = (1.0f - u * u * 0.55f) * (0.35f + 0.65f * bell((v_cav - 0.42f) * 1.6f));
+            mr = (int32_t)(52.0f - 40.0f * depth_c);
+            mg = (int32_t)(12.0f - 10.0f * depth_c);
+            mb = (int32_t)(18.0f - 14.0f * depth_c);
+
+            float y_tt = p->y_teeth_top[idx];
+            float y_tb = p->y_teeth_bot[idx];
+            float y_tg = p->y_tongue[idx];
+
+            /* Wet curved pink tongue inside lower half. */
+            if (fy >= y_tg && u < 0.86f) {
+                float tv = clamp01((fy - y_tg) / fm_maxf(3.0f, y_ib - y_tg));
+                float arch_l = clamp01(1.0f - u * u * 0.95f);
+                float crest = bell((tv - 0.24f) * 1.85f) * arch_l;
+                float sulcus = bell(u * 9.0f) * 0.22f * (1.0f - tv * 0.5f);
+                float tl = clamp01(0.28f + 0.68f * crest - sulcus - tv * 0.24f);
+                int32_t tnr = (int32_t)(pal->tng_dk[0] + (pal->tng_hi[0] - pal->tng_dk[0]) * tl);
+                int32_t tng = (int32_t)(pal->tng_dk[1] + (pal->tng_hi[1] - pal->tng_dk[1]) * tl);
+                int32_t tnb = (int32_t)(pal->tng_dk[2] + (pal->tng_hi[2] - pal->tng_dk[2]) * tl);
+                /* Subtle wet specular glint on tongue dome. */
+                if (crest > 0.62f) {
+                    float sp = (crest - 0.62f) * (crest - 0.62f) * 145.0f;
+                    tnr += (int32_t)sp; tng += (int32_t)(sp * 0.78f); tnb += (int32_t)(sp * 0.82f);
+                }
+                float ta = clamp01((fy - y_tg) * 0.85f);
+                blend_rgb(&mr, &mg, &mb, tnr, tng, tnb, ta);
+            }
+
+            /* Upper ivory teeth with soft dental arch falloff & delicate tooth seams. */
+            if (fy <= y_tt + 1.0f && u < 0.78f && y_tt > y_it + 0.6f) {
+                float tooth_pos = fm_fabsf(nx * 3.85f); /* ~7-8 visible front teeth */
+                float frac = tooth_pos - fm_floorf(tooth_pos);
+                float seam_d = fm_minf(frac, 1.0f - frac);
+                float seam = seam_d < 0.14f ? (0.14f - seam_d) * 2.1f : 0.0f;
+                /* Curved bottom scallop of each tooth tip. */
+                float tip_cut = (y_tt - seam * 1.15f * p->scale);
+                if (fy <= tip_cut + 0.8f) {
+                    float lip_sh = clamp01((fy - y_it) / (3.4f * p->scale));
+                    float side_sh = clamp01(1.0f - u * u * 1.15f);
+                    float lum = (0.58f + 0.42f * lip_sh) * (0.48f + 0.52f * side_sh) * (1.0f - seam * 0.24f);
+                    int32_t tr = (int32_t)(244.0f * lum);
+                    int32_t tg = (int32_t)(234.0f * lum);
+                    int32_t tb = (int32_t)(218.0f * lum);
+                    float ta = clamp01((tip_cut + 0.8f - fy) * 1.1f)
+                             * clamp01((0.78f - u) * 7.0f);
+                    blend_rgb(&mr, &mg, &mb, tr, tg, tb, ta);
+                }
+            }
+
+            /* Lower teeth peeking when mouth stretched wide. */
+            if (fy >= y_tb - 0.6f && u < 0.66f && y_tb < y_ib - 0.8f) {
+                float tooth_pos = fm_fabsf(nx * 4.6f);
+                float frac = tooth_pos - fm_floorf(tooth_pos);
+                float seam_d = fm_minf(frac, 1.0f - frac);
+                float seam = seam_d < 0.14f ? (0.14f - seam_d) * 1.8f : 0.0f;
+                float lip_sh = clamp01((y_ib - fy) / (3.0f * p->scale));
+                float side_sh = clamp01(1.0f - u * u * 1.35f);
+                float lum = (0.46f + 0.36f * lip_sh) * (0.46f + 0.54f * side_sh) * (1.0f - seam * 0.22f);
+                float ta = clamp01((fy - (y_tb - 0.6f)) * 1.1f)
+                         * clamp01((0.66f - u) * 7.0f);
+                blend_rgb(&mr, &mg, &mb, (int32_t)(232.0f * lum),
+                          (int32_t)(220.0f * lum), (int32_t)(204.0f * lum), ta);
+            }
+
+            /* Dark subtle inner lip occlusion line right at y_it & y_ib. */
+            float occ_t = clamp01((fy - y_it) / (1.8f * p->scale));
+            if (occ_t < 1.0f) {
+                mr = (int32_t)((float)mr * (0.45f + 0.55f * occ_t));
+                mg = (int32_t)((float)mg * (0.45f + 0.55f * occ_t));
+                mb = (int32_t)((float)mb * (0.45f + 0.55f * occ_t));
+            }
+        } else if (fy <= 0.5f * (y_it + y_ib)) {
+            /* --- UPPER LIP (angled gently downward -> softer darker midtone + bow rim) --- */
+            float th = fm_maxf(1.2f, y_it - y_ot);
+            float lv = clamp01((fy - y_ot) / th); /* 0 = outer bow, 1 = inner crease */
+            float side = clamp01(1.0f - u * u * 0.65f);
+            float shade = (0.76f - 0.52f * lv * lv) * (0.62f + 0.38f * side);
+            mr = (int32_t)(pal->lip_dk[0] + (pal->lip_mid[0] - pal->lip_dk[0]) * shade);
+            mg = (int32_t)(pal->lip_dk[1] + (pal->lip_mid[1] - pal->lip_dk[1]) * shade);
+            mb = (int32_t)(pal->lip_dk[2] + (pal->lip_mid[2] - pal->lip_dk[2]) * shade);
+            /* Fine glossy highlight along cupid's bow ridge. */
+            float ridge = bell((lv - 0.16f) * 4.5f) * bell(u * 1.9f);
+            if (ridge > 0.05f) {
+                mr += (int32_t)(ridge * 46.0f);
+                mg += (int32_t)(ridge * 38.0f);
+                mb += (int32_t)(ridge * 36.0f);
+            }
+            /* Closed-lip parting line shadow when mouth is shut. */
+            if (cav_h <= 0.9f && lv > 0.78f) {
+                float line = (lv - 0.78f) * (1.0f / 0.22f) * side;
+                float sf = 1.0f - line * 0.68f;
+                mr = (int32_t)((float)mr * sf);
+                mg = (int32_t)((float)mg * sf);
+                mb = (int32_t)((float)mb * sf);
+            }
+        } else {
+            /* --- LOWER LIP (plump curved pillow catching bright wet studio sheen!) --- */
+            float th = fm_maxf(1.2f, y_ob - y_ib);
+            float lv = clamp01((fy - y_ib) / th); /* 0 = inner wet rim, 1 = outer chin edge */
+            float side = clamp01(1.0f - u * u * 0.60f);
+            /* Cylinder shading peaking around lv = 0.34. */
+            float cyl = bell((lv - 0.34f) * 1.48f) * (0.58f + 0.42f * side);
+            if (cyl < 0.55f) {
+                float t = cyl * (1.0f / 0.55f);
+                mr = (int32_t)(pal->lip_dk[0] + (pal->lip_mid[0] - pal->lip_dk[0]) * t);
+                mg = (int32_t)(pal->lip_dk[1] + (pal->lip_mid[1] - pal->lip_dk[1]) * t);
+                mb = (int32_t)(pal->lip_dk[2] + (pal->lip_mid[2] - pal->lip_dk[2]) * t);
+            } else {
+                float t = (cyl - 0.55f) * (1.0f / 0.45f);
+                mr = (int32_t)(pal->lip_mid[0] + (pal->lip_hi[0] - pal->lip_mid[0]) * t);
+                mg = (int32_t)(pal->lip_mid[1] + (pal->lip_hi[1] - pal->lip_mid[1]) * t);
+                mb = (int32_t)(pal->lip_mid[2] + (pal->lip_hi[2] - pal->lip_mid[2]) * t);
+            }
+            /* Wet glossy specular highlight band (shifted gently toward left key light). */
+            float sp_y = bell((lv - 0.28f) * 4.2f);
+            float sp_x = bell((nx + 0.10f) * 1.75f);
+            /* Subtle fine vertical lip-grain break in the gloss. */
+            float grain = 0.80f + 0.20f * fm_sin_turns(nx * 11.0f);
+            float spec = sp_y * sp_x * grain;
+            if (spec > 0.04f) {
+                float s2 = spec * spec;
+                mr += (int32_t)(spec * 52.0f + s2 * 108.0f);
+                mg += (int32_t)(spec * 46.0f + s2 * 102.0f);
+                mb += (int32_t)(spec * 48.0f + s2 * 104.0f);
+            }
+            if (cav_h <= 0.9f && lv < 0.18f) {
+                float line = (0.18f - lv) * (1.0f / 0.18f) * side;
+                float sf = 1.0f - line * 0.62f;
+                mr = (int32_t)((float)mr * sf);
+                mg = (int32_t)((float)mg * sf);
+                mb = (int32_t)((float)mb * sf);
             }
         }
 
-        for (y = ry0; y < ry1; y++) {
-            uint16_t *row = dst + (uint32_t)(y - band_y) * MGFX_W;
-            float fy = (float)y;
-            float hy = (fy - p->head_cy) * p->inv_hry;
-            float hy2 = hy * hy;
-            if (!whole && hy2 >= 1.09f)
+        blend_rgb(&sr, &sg, &sb, mr, mg, mb, lip_cov);
+    }
+    *pr = sr; *pg = sg; *pb = sb;
+}
+
+#include "faces.inc"
+
+/* Take [a, b) out of the n stretches of s; returns how many are left. */
+static uint32_t cut(int32_t s[][2], uint32_t n, int32_t a, int32_t b)
+{
+    uint32_t i, k = n;
+    if (a >= b)
+        return n;
+    for (i = 0u; i < n; i++) {
+        int32_t s0 = s[i][0], s1 = s[i][1];
+        if (b <= s0 || a >= s1)
+            continue;
+        s[i][1] = a > s0 ? a : s0;                  /* the left part, maybe empty */
+        if (b < s1) {
+            s[k][0] = b;
+            s[k][1] = s1;
+            k++;
+        }
+    }
+    return k;
+}
+
+/* The original floating heads: a pillow with lips. */
+static void pillow_row(const mgfx_pal_t *pal, const mgfx_prep_t *p, uint32_t vi, float fy,
+                       int32_t s[][2], uint32_t n, uint16_t *row, const int32_t lit[2], int swap_be)
+{
+    const float hy = (fy - p->head_cy) * p->inv_hry, hy2 = hy * hy;
+    const int lips = fy >= p->lip_y0 && fy <= p->lip_y1;
+    uint32_t i;
+    int32_t x;
+    if (hy2 >= 1.09f)
+        return;
+    for (i = 0u; i < n; i++)
+        for (x = s[i][0]; x < s[i][1]; x++) {
+            float hx = ((float)x - (float)p->cx) * p->inv_hrx;
+            float r2 = hx * hx + hy2, head_alpha = 1.0f, hz, ndl, spec_skin, rim, nx;
+            int32_t sr, sg, sb;
+            if (r2 >= 1.08f)
                 continue;
-
-            for (x = p->x0; x < p->x1; x++) {
-                float hx = ((float)x - (float)p->cx) * p->inv_hrx;
-                float r2 = hx * hx + hy2;
-                int32_t sr, sg, sb;
-                float head_alpha = 1.0f;
-                int mouth = 1;
-                if (whole) {
-                    head_alpha = g->heads == MGFX_HEAD_ROBOTS
-                                 ? robot_pixel(g, p, vi, (float)x, fy, &sr, &sg, &sb)
-                                 : face_pixel(g, pal, p, vi, (float)x, fy, &sr, &sg, &sb, &mouth);
-                    if (head_alpha <= 0.004f)
-                        continue;
-                    if (g->heads == MGFX_HEAD_ROBOTS)
-                        mouth = 0;
-                    goto features;
-                }
-                if (r2 >= 1.08f)
+            if (r2 > 0.90f) {                       /* a soft silhouette */
+                head_alpha = clamp01((1.06f - r2) * 6.25f);
+                if (head_alpha <= 0.004f)
                     continue;
+            }
+            /* A sphere's normal (hx, hy, hz), the key light overhead left. */
+            hz = r2 < 1.0f ? g_sqrtf(1.0f - r2) : 0.0f;
+            ndl = clamp01(-0.24f * hx - 0.56f * hy + 0.80f * hz);
+            spec_skin = ndl > 0.78f ? (ndl - 0.78f) * (ndl - 0.78f) * 3.8f : 0.0f;
+            rim = 1.0f - hz;
+            rim = rim * rim * rim * (0.35f + 0.45f * clamp01(-hy + 0.35f));
+            if (ndl < 0.52f) {
+                float t = ndl * (1.0f / 0.52f);
+                sr = (int32_t)(pal->skin_sh[0] + (pal->skin_mid[0] - pal->skin_sh[0]) * t);
+                sg = (int32_t)(pal->skin_sh[1] + (pal->skin_mid[1] - pal->skin_sh[1]) * t);
+                sb = (int32_t)(pal->skin_sh[2] + (pal->skin_mid[2] - pal->skin_sh[2]) * t);
+            } else {
+                float t = (ndl - 0.52f) * (1.0f / 0.48f);
+                sr = (int32_t)(pal->skin_mid[0] + (pal->skin_hi[0] - pal->skin_mid[0]) * t);
+                sg = (int32_t)(pal->skin_mid[1] + (pal->skin_hi[1] - pal->skin_mid[1]) * t);
+                sb = (int32_t)(pal->skin_mid[2] + (pal->skin_hi[2] - pal->skin_mid[2]) * t);
+            }
+            sr += SKIN_TINT[vi][0] + (int32_t)(spec_skin * 34.0f + rim * (float)pal->rim[0] * 0.42f);
+            sg += SKIN_TINT[vi][1] + (int32_t)(spec_skin * 28.0f + rim * (float)pal->rim[1] * 0.42f);
+            sb += SKIN_TINT[vi][2] + (int32_t)(spec_skin * 24.0f + rim * (float)pal->rim[2] * 0.42f);
+            nx = ((float)x - (float)p->cx) * p->inv_rx;
+            if (lips && nx < 1.18f && nx > -1.18f)
+                lips_pixel(pal, p, x, fy, nx, &sr, &sg, &sb);
+            put_px(row + x, sr, sg, sb, head_alpha, lit, swap_be);
+        }
+}
 
-                /* Soft anti-aliased head/pillow silhouette. */
-                if (r2 > 0.90f) {
-                    head_alpha = clamp01((1.06f - r2) * 6.25f);
-                    if (head_alpha <= 0.004f)
-                        continue;
-                }
+/* Where this head hides everything behind it in row fy: [o[0], o[1]), a little less rather than more. */
+static void opaque_span(uint8_t heads, const mgfx_prep_t *p, float fy, int32_t o[2])
+{
+    float half = 0.0f, t;
+    o[0] = o[1] = 0;
+    if (p->x0 >= p->x1 || fy < (float)p->y0 || fy >= (float)p->y1)
+        return;
+    if (heads == MGFX_HEAD_LIPS) {
+        float hy = (fy - p->head_cy) * p->inv_hry;
+        t = 0.89f - hy * hy;
+        if (t > 0.0f) half = g_sqrtf(t) * p->head_rx;
+    } else {
+        float py = (fy - p->fcy) * p->inv_fs, e = p->inv_fs;
+        if (heads == MGFX_HEAD_ROBOTS) {
+            float hh = p->kind == CDSP_KID ? 46.0f : 53.0f, r = p->kind == CDSP_WOMAN ? 25.0f : p->kind == CDSP_KID ? 21.0f : 13.0f;
+            float ay = fm_fabsf(py);
+            half = ay < hh - r ? 45.0f - e : ay < hh - e ? 45.0f - r : 0.0f;
+        } else {
+            float ry, rx = face_rx(p, py, &ry), m = 1.0f - e / fm_minf(rx, ry), hy = py / ry;
+            t = m * m - hy * hy;
+            if (t > 0.0f) half = rx * g_sqrtf(t);
+        }
+        half *= p->fs;
+    }
+    if (half < 3.0f)
+        return;
+    o[0] = p->cx - (int32_t)half + 1;
+    o[1] = p->cx + (int32_t)half;
+    if (o[0] < p->x0) o[0] = p->x0;
+    if (o[1] > p->x1) o[1] = p->x1;
+}
 
-                /* Fake 3D sphere normal (hx, hy, hz) with overhead-left studio key light. */
-                float hz = r2 < 1.0f ? fm_sqrtf(1.0f - r2) : 0.0f;
-                float ndl = clamp01(-0.24f * hx - 0.56f * hy + 0.80f * hz);
-                /* Subtle rubbery sheen on upper cheeks / brow. */
-                float spec_skin = ndl > 0.78f ? (ndl - 0.78f) * (ndl - 0.78f) * 3.8f : 0.0f;
-                /* Soft cool backlight rim along silhouette edge. */
-                float rim = (1.0f - hz);
-                rim = rim * rim * rim * (0.35f + 0.45f * clamp01(-hy + 0.35f));
+void mgfx_render_band(const mgfx_state_t *g, uint16_t *dst, int32_t band_y, int32_t band_h, int swap_be)
+{
+    static const int8_t BAYER2[4] = {-3, 2, 3, -2};
+    const mgfx_pal_t *pal = &PALS[g->palette < MGFX_NPALS ? g->palette : 0u];
+    const int whole = g->heads != MGFX_HEAD_LIPS;
+    mgfx_pal_t own[MGFX_VOICES];
+    int32_t lit[MGFX_VOICES][2];
+    int32_t y, x;
+    uint32_t di, k, i;
 
-                /* Smooth 3-stop skin shading: shadow -> mid -> highlight. */
-                if (ndl < 0.52f) {
-                    float t = ndl * (1.0f / 0.52f);
-                    sr = (int32_t)(pal->skin_sh[0] + (pal->skin_mid[0] - pal->skin_sh[0]) * t);
-                    sg = (int32_t)(pal->skin_sh[1] + (pal->skin_mid[1] - pal->skin_sh[1]) * t);
-                    sb = (int32_t)(pal->skin_sh[2] + (pal->skin_mid[2] - pal->skin_sh[2]) * t);
-                } else {
-                    float t = (ndl - 0.52f) * (1.0f / 0.48f);
-                    sr = (int32_t)(pal->skin_mid[0] + (pal->skin_hi[0] - pal->skin_mid[0]) * t);
-                    sg = (int32_t)(pal->skin_mid[1] + (pal->skin_hi[1] - pal->skin_mid[1]) * t);
-                    sb = (int32_t)(pal->skin_mid[2] + (pal->skin_hi[2] - pal->skin_mid[2]) * t);
-                }
-                sr += tr_off + (int32_t)(spec_skin * 34.0f + rim * (float)pal->rim[0] * 0.42f);
-                sg += tg_off + (int32_t)(spec_skin * 28.0f + rim * (float)pal->rim[1] * 0.42f);
-                sb += tb_off + (int32_t)(spec_skin * 24.0f + rim * (float)pal->rim[2] * 0.42f);
+    for (di = 0u; di < MGFX_VOICES; di++) {
+        const mgfx_prep_t *p = &g->prep[di];
+        /* A little brighter while it sings; the back row a little cooler. */
+        float l = p->depth * (0.92f + 0.14f * p->active_glow);
+        lit[di][0] = (int32_t)(l * 1024.0f + 0.5f);
+        lit[di][1] = (int32_t)(l * (di < 3u && g->layout == MGFX_LAYOUT_STAGE ? 1.06f : 1.0f) * 1024.0f + 0.5f);
+        if (l >= 0.99f && l <= 1.01f)
+            lit[di][0] = lit[di][1] = 1024;
+        /* Whose lips: a man's are close to his skin, a child's small and pink. */
+        own[di] = *pal;
+        if (whole && p->kind != CDSP_WOMAN) {
+            int32_t w = p->kind == CDSP_MAN ? 150 : 90, q;
+            for (q = 0; q < 3; q++) {
+                own[di].lip_dk[q] = (uint8_t)((own[di].lip_dk[q] * (256 - w) + own[di].skin_sh[q] * w) >> 8);
+                own[di].lip_mid[q] = (uint8_t)((own[di].lip_mid[q] * (256 - w) + own[di].skin_mid[q] * w * 7 / 8) >> 8);
+                own[di].lip_hi[q] = (uint8_t)((own[di].lip_hi[q] * (256 - w) + own[di].skin_hi[q] * w * 7 / 8) >> 8);
+            }
+        }
+    }
 
-            features:;
-                /* Evaluate mouth features for this column. */
-                int32_t idx = x - p->x0;
-                float nx = ((float)x - (float)p->cx) * p->inv_rx;
-                float u = fm_fabsf(nx);
+    /* A row at a time: the stage, then the heads back to front, each only where nothing in front hides it. */
+    for (y = band_y; y < band_y + band_h; y++) {
+        uint16_t *row = dst + (uint32_t)(y - band_y) * MGFX_W;
+        const float fy = (float)y;
+        int32_t op[MGFX_VOICES][2], s[MGFX_VOICES + 2u][2];
+        uint32_t n = 1u;
 
-                if (mouth && u < 1.18f) {
-                    float y_ot = p->y_out_top[idx];
-                    float y_it = p->y_in_top[idx];
-                    float y_ib = p->y_in_bot[idx];
-                    float y_ob = p->y_out_bot[idx];
+        for (di = 0u; di < MGFX_VOICES; di++)
+            opaque_span(g->heads, &g->prep[DRAW_ORDER[di]], fy, op[di]);
 
-                    /* Subtle philtrum indent above cupid's bow. */
-                    if (fy < y_ot && fy > y_ot - 13.0f * p->scale && u < 0.24f) {
-                        float pf = bell(u * 4.5f) * clamp01(1.0f - (y_ot - fy) / (13.0f * p->scale));
-                        sr -= (int32_t)(pf * 16.0f);
-                        sg -= (int32_t)(pf * 13.0f);
-                        sb -= (int32_t)(pf * 11.0f);
+        /* the stage: a radial glow and a 2x2 dither */
+        s[0][0] = 0; s[0][1] = MGFX_W;
+        for (di = 0u; di < MGFX_VOICES; di++)
+            n = cut(s, n, op[di][0], op[di][1]);
+        {
+            int32_t ty = (y * 256) / MGFX_H, dy2 = (y - 108) * (y - 108), by = (y & 1) << 1;
+            int32_t br0 = pal->bg_top[0] + (((int32_t)pal->bg_bot[0] - pal->bg_top[0]) * ty >> 8);
+            int32_t bg0 = pal->bg_top[1] + (((int32_t)pal->bg_bot[1] - pal->bg_top[1]) * ty >> 8);
+            int32_t bb0 = pal->bg_top[2] + (((int32_t)pal->bg_bot[2] - pal->bg_top[2]) * ty >> 8);
+            int32_t kr = (int32_t)pal->bg_glow[0] - br0, kg = (int32_t)pal->bg_glow[1] - bg0, kb = (int32_t)pal->bg_glow[2] - bb0;
+            for (i = 0u; i < n; i++) {
+                int32_t last = -1;
+                uint16_t c[2] = {0u, 0u};
+                for (x = s[i][0]; x < s[i][1]; x++) {
+                    int32_t glow = 256 - (((x - 120) * (x - 120) + dy2) >> 7);
+                    if (glow < 0) glow = 0;
+                    if (glow != last) {             /* both colours of the dither, for as long as the glow stays */
+                        int32_t r = br0 + (kr * glow >> 9), gv = bg0 + (kg * glow >> 9), b = bb0 + (kb * glow >> 9);
+                        int32_t d0 = BAYER2[by], d1 = BAYER2[by + 1];
+                        c[0] = pack565(r + d0, gv + (d0 >> 1), b + d0, swap_be);
+                        c[1] = pack565(r + d1, gv + (d1 >> 1), b + d1, swap_be);
+                        last = glow;
                     }
-
-                    /* Soft ambient-occlusion shadow under the plump lower lip (gives instant 3D pop!). */
-                    if (fy >= y_ob && fy < y_ob + 10.0f * p->scale && u < 0.96f) {
-                        float sh = (1.0f - (fy - y_ob) / (10.0f * p->scale)) * (1.0f - u * u);
-                        float sf = 1.0f - sh * 0.36f;
-                        sr = (int32_t)((float)sr * sf);
-                        sg = (int32_t)((float)sg * sf);
-                        sb = (int32_t)((float)sb * sf);
-                    }
-
-                    /* Cheek dimple crease hugging the outer mouth corners. */
-                    if (u > 0.84f && u < 1.16f) {
-                        float dy_c = fm_fabsf(fy - 0.5f * (y_it + y_ib));
-                        float rad_c = 6.5f * p->scale;
-                        if (dy_c < rad_c) {
-                            float df = bell((u - 1.0f) * 6.0f) * (1.0f - dy_c / rad_c);
-                            float sf = 1.0f - df * 0.38f;
-                            sr = (int32_t)((float)sr * sf);
-                            sg = (int32_t)((float)sg * sf);
-                            sb = (int32_t)((float)sb * sf);
-                        }
-                    }
-
-                    /* Inside the outer lip envelope (with soft 1.35px anti-aliased vermilion edge). */
-                    if (u < 1.04f && fy >= y_ot - aa_px && fy <= y_ob + aa_px) {
-                        float corner_fade = u > 0.92f ? clamp01((1.03f - u) * 9.0f) : 1.0f;
-                        float edge_top = clamp01((fy - (y_ot - aa_px)) / (aa_px * 1.4f));
-                        float edge_bot = clamp01(((y_ob + aa_px) - fy) / (aa_px * 1.4f));
-                        float lip_cov = fm_minf(edge_top, edge_bot) * corner_fade;
-
-                        int32_t mr = sr, mg = sg, mb = sb;
-                        float cav_h = y_ib - y_it;
-
-                        if (cav_h > 0.6f && fy > y_it && fy < y_ib && u < 0.90f) {
-                            /* --- ORAL CAVITY (throat, teeth, wet tongue) --- */
-                            float v_cav = (fy - y_it) / cav_h; /* 0 = under upper lip, 1 = above lower lip */
-                            /* Deep crimson-black throat gradient (darkest toward upper-middle back). */
-                            float depth_c = (1.0f - u * u * 0.55f) * (0.35f + 0.65f * bell((v_cav - 0.42f) * 1.6f));
-                            mr = (int32_t)(52.0f - 40.0f * depth_c);
-                            mg = (int32_t)(12.0f - 10.0f * depth_c);
-                            mb = (int32_t)(18.0f - 14.0f * depth_c);
-
-                            float y_tt = p->y_teeth_top[idx];
-                            float y_tb = p->y_teeth_bot[idx];
-                            float y_tg = p->y_tongue[idx];
-
-                            /* Wet curved pink tongue inside lower half. */
-                            if (fy >= y_tg && u < 0.86f) {
-                                float tv = clamp01((fy - y_tg) / fm_maxf(3.0f, y_ib - y_tg));
-                                float arch_l = clamp01(1.0f - u * u * 0.95f);
-                                float crest = bell((tv - 0.24f) * 1.85f) * arch_l;
-                                float sulcus = bell(u * 9.0f) * 0.22f * (1.0f - tv * 0.5f);
-                                float tl = clamp01(0.28f + 0.68f * crest - sulcus - tv * 0.24f);
-                                int32_t tnr = (int32_t)(pal->tng_dk[0] + (pal->tng_hi[0] - pal->tng_dk[0]) * tl);
-                                int32_t tng = (int32_t)(pal->tng_dk[1] + (pal->tng_hi[1] - pal->tng_dk[1]) * tl);
-                                int32_t tnb = (int32_t)(pal->tng_dk[2] + (pal->tng_hi[2] - pal->tng_dk[2]) * tl);
-                                /* Subtle wet specular glint on tongue dome. */
-                                if (crest > 0.62f) {
-                                    float sp = (crest - 0.62f) * (crest - 0.62f) * 145.0f;
-                                    tnr += (int32_t)sp; tng += (int32_t)(sp * 0.78f); tnb += (int32_t)(sp * 0.82f);
-                                }
-                                float ta = clamp01((fy - y_tg) * 0.85f);
-                                blend_rgb(&mr, &mg, &mb, tnr, tng, tnb, ta);
-                            }
-
-                            /* Upper ivory teeth with soft dental arch falloff & delicate tooth seams. */
-                            if (fy <= y_tt + 1.0f && u < 0.78f && y_tt > y_it + 0.6f) {
-                                float tooth_pos = fm_fabsf(nx * 3.85f); /* ~7-8 visible front teeth */
-                                float frac = tooth_pos - fm_floorf(tooth_pos);
-                                float seam_d = fm_minf(frac, 1.0f - frac);
-                                float seam = seam_d < 0.14f ? (0.14f - seam_d) * 2.1f : 0.0f;
-                                /* Curved bottom scallop of each tooth tip. */
-                                float tip_cut = (y_tt - seam * 1.15f * p->scale);
-                                if (fy <= tip_cut + 0.8f) {
-                                    float lip_sh = clamp01((fy - y_it) / (3.4f * p->scale));
-                                    float side_sh = clamp01(1.0f - u * u * 1.15f);
-                                    float lum = (0.58f + 0.42f * lip_sh) * (0.48f + 0.52f * side_sh) * (1.0f - seam * 0.24f);
-                                    int32_t tr = (int32_t)(244.0f * lum);
-                                    int32_t tg = (int32_t)(234.0f * lum);
-                                    int32_t tb = (int32_t)(218.0f * lum);
-                                    float ta = clamp01((tip_cut + 0.8f - fy) * 1.1f)
-                                             * clamp01((0.78f - u) * 7.0f);
-                                    blend_rgb(&mr, &mg, &mb, tr, tg, tb, ta);
-                                }
-                            }
-
-                            /* Lower teeth peeking when mouth stretched wide. */
-                            if (fy >= y_tb - 0.6f && u < 0.66f && y_tb < y_ib - 0.8f) {
-                                float tooth_pos = fm_fabsf(nx * 4.6f);
-                                float frac = tooth_pos - fm_floorf(tooth_pos);
-                                float seam_d = fm_minf(frac, 1.0f - frac);
-                                float seam = seam_d < 0.14f ? (0.14f - seam_d) * 1.8f : 0.0f;
-                                float lip_sh = clamp01((y_ib - fy) / (3.0f * p->scale));
-                                float side_sh = clamp01(1.0f - u * u * 1.35f);
-                                float lum = (0.46f + 0.36f * lip_sh) * (0.46f + 0.54f * side_sh) * (1.0f - seam * 0.22f);
-                                float ta = clamp01((fy - (y_tb - 0.6f)) * 1.1f)
-                                         * clamp01((0.66f - u) * 7.0f);
-                                blend_rgb(&mr, &mg, &mb, (int32_t)(232.0f * lum),
-                                          (int32_t)(220.0f * lum), (int32_t)(204.0f * lum), ta);
-                            }
-
-                            /* Dark subtle inner lip occlusion line right at y_it & y_ib. */
-                            float occ_t = clamp01((fy - y_it) / (1.8f * p->scale));
-                            if (occ_t < 1.0f) {
-                                mr = (int32_t)((float)mr * (0.45f + 0.55f * occ_t));
-                                mg = (int32_t)((float)mg * (0.45f + 0.55f * occ_t));
-                                mb = (int32_t)((float)mb * (0.45f + 0.55f * occ_t));
-                            }
-                        } else if (fy <= 0.5f * (y_it + y_ib)) {
-                            /* --- UPPER LIP (angled gently downward -> softer darker midtone + bow rim) --- */
-                            float th = fm_maxf(1.2f, y_it - y_ot);
-                            float lv = clamp01((fy - y_ot) / th); /* 0 = outer bow, 1 = inner crease */
-                            float side = clamp01(1.0f - u * u * 0.65f);
-                            float shade = (0.76f - 0.52f * lv * lv) * (0.62f + 0.38f * side);
-                            mr = (int32_t)(pal->lip_dk[0] + (pal->lip_mid[0] - pal->lip_dk[0]) * shade);
-                            mg = (int32_t)(pal->lip_dk[1] + (pal->lip_mid[1] - pal->lip_dk[1]) * shade);
-                            mb = (int32_t)(pal->lip_dk[2] + (pal->lip_mid[2] - pal->lip_dk[2]) * shade);
-                            /* Fine glossy highlight along cupid's bow ridge. */
-                            float ridge = bell((lv - 0.16f) * 4.5f) * bell(u * 1.9f);
-                            if (ridge > 0.05f) {
-                                mr += (int32_t)(ridge * 46.0f);
-                                mg += (int32_t)(ridge * 38.0f);
-                                mb += (int32_t)(ridge * 36.0f);
-                            }
-                            /* Closed-lip parting line shadow when mouth is shut. */
-                            if (cav_h <= 0.9f && lv > 0.78f) {
-                                float line = (lv - 0.78f) * (1.0f / 0.22f) * side;
-                                float sf = 1.0f - line * 0.68f;
-                                mr = (int32_t)((float)mr * sf);
-                                mg = (int32_t)((float)mg * sf);
-                                mb = (int32_t)((float)mb * sf);
-                            }
-                        } else {
-                            /* --- LOWER LIP (plump curved pillow catching bright wet studio sheen!) --- */
-                            float th = fm_maxf(1.2f, y_ob - y_ib);
-                            float lv = clamp01((fy - y_ib) / th); /* 0 = inner wet rim, 1 = outer chin edge */
-                            float side = clamp01(1.0f - u * u * 0.60f);
-                            /* Cylinder shading peaking around lv = 0.34. */
-                            float cyl = bell((lv - 0.34f) * 1.48f) * (0.58f + 0.42f * side);
-                            if (cyl < 0.55f) {
-                                float t = cyl * (1.0f / 0.55f);
-                                mr = (int32_t)(pal->lip_dk[0] + (pal->lip_mid[0] - pal->lip_dk[0]) * t);
-                                mg = (int32_t)(pal->lip_dk[1] + (pal->lip_mid[1] - pal->lip_dk[1]) * t);
-                                mb = (int32_t)(pal->lip_dk[2] + (pal->lip_mid[2] - pal->lip_dk[2]) * t);
-                            } else {
-                                float t = (cyl - 0.55f) * (1.0f / 0.45f);
-                                mr = (int32_t)(pal->lip_mid[0] + (pal->lip_hi[0] - pal->lip_mid[0]) * t);
-                                mg = (int32_t)(pal->lip_mid[1] + (pal->lip_hi[1] - pal->lip_mid[1]) * t);
-                                mb = (int32_t)(pal->lip_mid[2] + (pal->lip_hi[2] - pal->lip_mid[2]) * t);
-                            }
-                            /* Wet glossy specular highlight band (shifted gently toward left key light). */
-                            float sp_y = bell((lv - 0.28f) * 4.2f);
-                            float sp_x = bell((nx + 0.10f) * 1.75f);
-                            /* Subtle fine vertical lip-grain break in the gloss. */
-                            float grain = 0.80f + 0.20f * fm_sin_turns(nx * 11.0f);
-                            float spec = sp_y * sp_x * grain;
-                            if (spec > 0.04f) {
-                                float s2 = spec * spec;
-                                mr += (int32_t)(spec * 52.0f + s2 * 108.0f);
-                                mg += (int32_t)(spec * 46.0f + s2 * 102.0f);
-                                mb += (int32_t)(spec * 48.0f + s2 * 104.0f);
-                            }
-                            if (cav_h <= 0.9f && lv < 0.18f) {
-                                float line = (0.18f - lv) * (1.0f / 0.18f) * side;
-                                float sf = 1.0f - line * 0.62f;
-                                mr = (int32_t)((float)mr * sf);
-                                mg = (int32_t)((float)mg * sf);
-                                mb = (int32_t)((float)mb * sf);
-                            }
-                        }
-
-                        blend_rgb(&sr, &sg, &sb, mr, mg, mb, lip_cov);
-                    }
-                }
-
-                /* Apply perspective depth/activity brightness (with slight cool atmospheric tint for back row). */
-                if (lit_mul < 0.99f || lit_mul > 1.01f) {
-                    sr = (int32_t)((float)sr * lit_mul);
-                    sg = (int32_t)((float)sg * lit_mul);
-                    sb = (int32_t)((float)sb * (lit_mul * (vi < 3u && g->layout == MGFX_LAYOUT_STAGE ? 1.06f : 1.0f)));
-                }
-
-                if (head_alpha < 0.996f) {
-                    int32_t br, bg, bb;
-                    unpack565(row[x], swap_be, &br, &bg, &bb);
-                    blend_rgb(&br, &bg, &bb, sr, sg, sb, head_alpha);
-                    row[x] = pack565(br, bg, bb, swap_be);
-                } else {
-                    row[x] = pack565(sr, sg, sb, swap_be);
+                    row[x] = c[x & 1];
                 }
             }
+        }
+
+        for (di = 0u; di < MGFX_VOICES; di++) {
+            const uint32_t vi = DRAW_ORDER[di];
+            const mgfx_prep_t *p = &g->prep[vi];
+            if (y < p->y0 || y >= p->y1 || p->x0 >= p->x1)
+                continue;
+            s[0][0] = p->x0; s[0][1] = p->x1;
+            n = 1u;
+            for (k = di + 1u; k < MGFX_VOICES; k++)
+                n = cut(s, n, op[k][0], op[k][1]);
+            if (g->heads == MGFX_HEAD_ROBOTS)
+                robot_row(g, p, vi, fy, s, n, row, lit[vi], swap_be);
+            else if (whole)
+                face_row(g, &own[vi], p, vi, fy, s, n, row, lit[vi], swap_be);
+            else
+                pillow_row(pal, p, vi, fy, s, n, row, lit[vi], swap_be);
         }
     }
 }

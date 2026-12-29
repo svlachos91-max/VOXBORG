@@ -29,11 +29,11 @@ Version 0.7.0 was tested on a real FM-1: installed from the official V15, played
 
 Neither of these is a bug in VOXBORG.
 
-### The vocoder shows a red "NO MIC"
+### The vocoder shows a red "NO USB" or "NO MIC"
 
-The FM-1 has no built-in microphone. A red `NO MIC` only means that no sound is coming in: the vocoder needs an audio input, and until it gets one the talking robot speaks instead. To record your voice with `REC`, have the sound coming in first.
+The FM-1 has no built-in microphone. A red `NO USB` (`NO MIC` in RemoteFM1, and on the FM-1 up to version 0.7.0) only means that no sound is coming in: the vocoder needs an audio input, and until it gets one the talking robot speaks instead. To record your voice with `REC`, have the sound coming in first.
 
-- **From a computer:** connect the FM-1 over USB and choose **FM-1** or **Felucca** (the name can vary) as the computer's sound output. Play something with speech: `NO MIC` becomes `MIC`. It comes back about a second after the sound stops.
+- **From a computer:** connect the FM-1 over USB and choose **FM-1** or **Felucca** (the name can vary) as the computer's sound output. Play something with speech: `NO USB` becomes `USB`. It comes back about a second after the sound stops.
 - **With your own voice:** the computer has to send its microphone to that output. Use headphones, or the microphone hears the choir too.
 - **In RemoteFM1:** turn on "Audio input" and allow the microphone.
 - **Without any input:** on the Vocoder page (`FX` twice), turn K2 to `ROBOT`.
@@ -72,7 +72,7 @@ A key played over the loop takes the four mouths; the loop sings on when you let
 | **Choir** | `ARP`, or `ENV` again | Men | Women | Kids | Singers per mouth |
 | Vibrato | `LFO` | Depth | Rate | Humanize | Delay |
 | Space | `FX` | Reverb | Size | Warmth | Width |
-| **Vocoder** | `FX` again | Mix | Mic or robot | Level | Formant shift |
+| **Vocoder** | `FX` again | Mix | USB (or mic), or robot | Level | Formant shift |
 | Touch | `GLO` | Pressure target | Depth | Sensitivity | Velocity |
 | **Look** | `GLO` again | Heads | Colour | Layout | |
 | **Track** | `SEQ` | Tempo | Quantize | Loop | Click |
@@ -88,8 +88,8 @@ git clone --recursive https://github.com/svlachos91-max/VOXBORG.git && cd VOXBOR
 ./base/tools/setup_toolchain.sh --only jieli,ac79-sdk
 ./tests/run_unit.sh                    # unit tests
 ./tests/run_sim.sh                     # the whole app in the simulator (needs Pillow)
-./build.sh --no-ble --release 0.7.0    # app/build/voxborg-0.7.0.fwsc
-./build.sh --rfm1 --release 0.7.0      # app/build/voxborg-0.7.0.rfm1 (needs Emscripten)
+./build.sh --no-ble --release 0.7.1    # app/build/voxborg-0.7.1.fwsc
+./build.sh --rfm1 --release 0.7.1      # app/build/voxborg-0.7.1.rfm1 (needs Emscripten)
 ```
 
 `build.sh` applies `patches/fm1-base-voxborg.patch` to `base/` once: the microphone input for RemoteFM1. A new release on GitHub with a tag such as `v0.7.0` makes it build, test, sign and publish the release. Package identity: `FM-1_869` followed by the version (0.7.0 is `FM-1_869000700`).
