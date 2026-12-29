@@ -9,7 +9,7 @@
 #include "seq.h"
 
 #define SET_MAGIC 0x43485231u /* "CHR1" */
-#define SET_VER 2u            /* 1: without what follows presets[] in settings_t */
+#define SET_VER 3u            /* 1: without what follows presets[] in settings_t; 2: without eq[] */
 
 enum {
     PG_SING = 0, /* HOME */
@@ -22,14 +22,15 @@ enum {
     PG_CHOIR = 7,/* ENV again */
     PG_VOC = 8,  /* FX again */
     PG_LOOK = 9, /* GLO again */
-    NPAGES = 10
+    PG_EQ = 10,  /* FX a third time */
+    NPAGES = 11
 };
 
 static const char *const PAGE_NAME[NPAGES] = {
-    "SING", "HARMONY", "VOICE", "VIBRATO", "SPACE", "TOUCH", "TRACK", "CHOIR", "VOCODER", "LOOK"
+    "SING", "HARMONY", "VOICE", "VIBRATO", "SPACE", "TOUCH", "TRACK", "CHOIR", "VOCODER", "LOOK", "VOICE EQ"
 };
 static const uint8_t PAGE_BTN[NPAGES] = {
-    B_HOME, B_EDIT, B_ENV, B_LFO, B_FX, B_GLO, B_SEQ, B_ARP, B_FX, B_GLO
+    B_HOME, B_EDIT, B_ENV, B_LFO, B_FX, B_GLO, B_SEQ, B_ARP, B_FX, B_GLO, B_FX
 };
 static const char *const PRS_TGT_NAME[PRS_NTGTS] = {
     "OPEN", "VOWEL", "VIB", "PITCH", "BOTH"
@@ -61,8 +62,10 @@ typedef struct {
     choir_mix_t mix[CHOIR_NPRESETS];
     uint8_t heads;           /* HEADS_* */
     uint8_t rsv2[3];
+    int8_t eq[CHOIR_NPRESETS][VOC_EQS]; /* the vocoder's equalizer, dB, a preset's own */
 } settings_t;
 #define SET_V1_BYTES ((int)__builtin_offsetof(settings_t, mix))
+#define SET_V2_BYTES ((int)__builtin_offsetof(settings_t, eq))
 
 static settings_t set;
 static uint8_t set_dirty;
@@ -211,6 +214,11 @@ static inline choir_mix_t *cur_m(void)
     return &set.mix[set.cur_preset % CHOIR_NPRESETS];
 }
 
+static inline int8_t *cur_eq(void)
+{
+    return set.eq[set.cur_preset % CHOIR_NPRESETS];
+}
+
 static void mix_default(choir_mix_t *m, uint32_t voices)
 {
     m->men = voices >= 4u ? 2u : voices >= 2u ? 1u : 0u;
@@ -341,6 +349,9 @@ static void preset_to_dsp(const choir_preset_t *pr, cdsp_params_t *dp)
     dp->pitch_bend = ui.midi_bend;
     {
         const choir_mix_t *m = cur_m();
+        uint32_t k;
+        for (k = 0u; k < VOC_EQS; k++)
+            dp->voc_eq[k] = cur_eq()[k];
         mix_kinds(m, count_to_mask(pr->voice_count), dp->kind);
         dp->size = m->size;
         dp->voc_src = m->voc_src;
@@ -691,6 +702,7 @@ void app_panic(void)
 static void settings_extras(void)       /* what version 1 did not have */
 {
     uint32_t i;
+    __builtin_memset(set.eq, 0, sizeof set.eq);
     set.ver = SET_VER;
     set.heads = HEADS_AUTO;
     set.rsv2[0] = set.rsv2[1] = set.rsv2[2] = 0u;
@@ -734,7 +746,10 @@ static int settings_valid(const settings_t *s)
             const choir_mix_t *m = &s->mix[i];
             if ((uint32_t)m->men + m->women + m->kids != p->voice_count) return 0;
             if (m->size < 1u || m->size > CDSP_MAX_SIZE || m->voc_mix > 100u || m->voc_level > 100u) return 0;
+            uint32_t k;
             if (m->voc_src >= VOC_NSRC || m->voc_shift < -12 || m->voc_shift > 12) return 0;
+            for (k = 0u; k < VOC_EQS; k++)
+                if (s->eq[i][k] < -VOC_EQ_MAX || s->eq[i][k] > VOC_EQ_MAX) return 0;
         }
     }
     return 1;
@@ -748,6 +763,10 @@ static void settings_load(void)
         for (i = 0u; i < CHOIR_NPRESETS; i++)
             if (set.presets[i].voice_count < 1u || set.presets[i].voice_count > 4u) set.presets[i].voice_count = 4u;
         settings_extras();
+        n = (int)sizeof set;
+    } else if (n == SET_V2_BYTES && set.ver == 2u) {        /* before the equalizer: flat */
+        set.ver = SET_VER;
+        __builtin_memset(set.eq, 0, sizeof set.eq);
         n = (int)sizeof set;
     }
     if (n != (int)sizeof set || !settings_valid(&set))
@@ -969,6 +988,9 @@ static void knob_edit(int k, int32_t d)
         look_heads();
         break;
     }
+    case PG_EQ:
+        cur_eq()[k] = (int8_t)clamp(cur_eq()[k] + d, -VOC_EQ_MAX, VOC_EQ_MAX);
+        break;
     case PG_LOOK:
         if (k == 0) set.heads = (uint8_t)clamp(set.heads + (d > 0 ? 1 : -1), 0, HEADS_N - 1);
         else if (k == 1) pr->palette = (uint8_t)clamp(pr->palette + (d > 0 ? 1 : -1), 0, MGFX_NPALS - 1);
@@ -1102,6 +1124,15 @@ static void knob_info(int page, int k, const char **lbl, char *val, uint32_t cap
         }
         break;
     }
+    case PG_EQ: {
+        static const char *const EQ_NAME[VOC_EQS] = {"LOW", "LOW MID", "HIGH MID", "HIGH"};
+        const int32_t db = cur_eq()[k];
+        *lbl = EQ_NAME[k];
+        if (db > 0) s_copy(val, cap, "+");
+        s_int(db, nb); s_cat(val, cap, nb); s_cat(val, cap, " dB");
+        *pct = (db + VOC_EQ_MAX) * 100 / (2 * VOC_EQ_MAX);
+        break;
+    }
     case PG_LOOK:
         if (k == 0) { *lbl = "HEADS"; s_copy(val, cap, HEADS_NAME[set.heads]); *pct = set.heads * 100 / (HEADS_N - 1); }
         else if (k == 1) { *lbl = "COLOR"; s_copy(val, cap, mgfx_palette_name(pr->palette)); *pct = pr->palette * 100 / (MGFX_NPALS - 1); }
@@ -1222,10 +1253,12 @@ static void input(void)
 
         for (pg = 0; pg < PG_TRACK; pg++) {
             if (PAGE_BTN[pg] == k) {
-                /* ENV, FX and GLO have a second page: the same button again while the first shows. */
+                /* ENV, FX and GLO have a second page: the same button again while the first shows. FX has a third. */
                 int two = pg == PG_VOICE ? PG_CHOIR : pg == PG_SPACE ? PG_VOC : pg == PG_TOUCH ? PG_LOOK : pg;
                 if (two != pg && ui.page == pg)
                     pg = two;
+                else if (pg == PG_SPACE && ui.page == PG_VOC)
+                    pg = PG_EQ;
                 ui.page = (uint8_t)pg;
                 ui.hud_until = now + 2600u;
                 ui.last_knob = -1;
@@ -1388,6 +1421,7 @@ static void input(void)
                 ui.save_t = 0u;
                 set.presets[set.cur_preset] = FACTORY_PRESETS[set.cur_preset];
                 mix_default(cur_m(), cur_p()->voice_count);
+                __builtin_memset(cur_eq(), 0, VOC_EQS);
                 set_dirty = 1u;
                 sync_harm_cfg();
                 mgfx_impulse(&mgfx, 0x0Fu, 0.7f);
@@ -1578,10 +1612,41 @@ static void draw_top_overlay(int32_t by, int32_t bh, uint32_t now, uint16_t acce
     cv_text(235 - rw - 5, 6, &FONT_XS, rbuf, harm.hold ? RGB(130, 240, 162) : RGB(188, 196, 206));
 }
 
+/* The equalizer over the deck: what each of the 16 bands says now, and the curve of the four knobs across them. */
+static void draw_eq(int32_t by, int32_t bh, uint32_t now, uint16_t accent)
+{
+    const int32_t top = 122 - by, mid = top + 26, h = 46;
+    static float peak[VOC_BANDS];                   /* bars rise at once and fall slowly */
+    const int8_t *db = cur_eq();
+    int32_t b, x, k, last = 0;
+    mgfx_darken_rect(cv_px, by, bh, 0, 122, 240, 54, 7, 9, 13, 196, 1);
+    for (b = 0; b < (int32_t)VOC_BANDS; b++) {
+        const float lv = cur_m()->voc_mix ? voc_band_level(&dsp.voc, (uint32_t)b) : 0.0f;
+        int32_t bar;
+        peak[b] = fm_maxf(lv, peak[b] - 0.035f);
+        bar = (int32_t)(fm_maxf(peak[b], 0.0f) * (float)h);
+        cv_rect(8 + b * 14, top + 50 - h, 12, h, RGB(24, 28, 35));
+        if (bar) cv_rect(8 + b * 14, top + 50 - bar, 12, bar, RGB(74, 92, 112));
+    }
+    cv_rect(8, mid, 222, 1, RGB(70, 76, 88));       /* 0 dB */
+    for (x = 8; x < 230; x++) {                     /* the knobs sit on bands 1.5, 5.5, 9.5 and 13.5 */
+        int32_t p = clamp((x - 8 - 28) * 256 / 56, 0, 768), i = p >= 512 ? 2 : p >> 8, y;
+        y = mid - ((int32_t)db[i] * 256 + ((int32_t)db[i + 1] - db[i]) * (p - i * 256)) * 22 / (VOC_EQ_MAX * 256);
+        if (x == 8) last = y;
+        cv_rect(x, y < last ? y : last, 1, (y < last ? last - y : y - last) + 2, accent);
+        last = y;
+    }
+    for (k = 0; k < (int32_t)VOC_EQS; k++)
+        cv_rect(8 + 28 + k * 56 - 3, mid - (int32_t)db[k] * 22 / VOC_EQ_MAX - 2, 7, 6,
+                ui.last_knob == k && now < ui.knob_until ? C_WHITE : accent);
+    if (!cur_m()->voc_mix)
+        cv_text((240 - text_w(&FONT_XS, "VOCODER IS OFF")) / 2, top + 6, &FONT_XS, "VOCODER IS OFF", C_WHITE);
+}
+
 static void draw_bottom_overlay(int32_t by, int32_t bh, uint32_t now, uint16_t accent)
 {
     const choir_preset_t *pr = cur_p();
-    int show_hud = (ui.hud_until && now < ui.hud_until);
+    int show_hud = (ui.hud_until && now < ui.hud_until) || ui.page == PG_EQ;     /* the equalizer stays: it is a meter too */
     int show_vow = (!show_hud && ui.vowel_until && now < ui.vowel_until);
 
     if (show_vow) {
@@ -1633,10 +1698,11 @@ static void draw_bottom_overlay(int32_t by, int32_t bh, uint32_t now, uint16_t a
 
     /* Deck header: page name, 6 tiny page dots, preset number & name. */
     cv_text(8, ly + 3, &FONT_XS, PAGE_NAME[ui.page], accent);
-    if (ui.page == PG_VOICE || ui.page == PG_SPACE || ui.page == PG_TOUCH) {
+    if (ui.page == PG_VOICE || ui.page == PG_SPACE || ui.page == PG_TOUCH || ui.page == PG_VOC) {
         /* there is more behind the same button: say so */
-        const char *more = ui.page == PG_VOICE ? "ENV AGAIN: CHOIR" : ui.page == PG_SPACE ? "FX AGAIN: VOCODER" : "GLO AGAIN: LOOK";
-        cv_text(52, ly + 5, &FONT_T, more, C_WHITE);
+        const char *more = ui.page == PG_VOICE ? "ENV AGAIN: CHOIR" : ui.page == PG_SPACE ? "FX AGAIN: VOCODER"
+                           : ui.page == PG_VOC ? "FX AGAIN: EQ" : "GLO AGAIN: LOOK";
+        cv_text(ui.page == PG_VOC ? 66 : 52, ly + 5, &FONT_T, more, C_WHITE);
     } else {
         for (i = 0; i < NPAGES; i++)
             cv_rect(68 + i * 7, ly + 8, 4, 4, i == ui.page ? accent : RGB(68, 74, 84));
@@ -1647,6 +1713,9 @@ static void draw_bottom_overlay(int32_t by, int32_t bh, uint32_t now, uint16_t a
     s_cat(ptag, sizeof(ptag), pr->name);
     cv_text(233 - text_w(&FONT_XS, ptag), ly + 3, &FONT_XS, ptag, RGB(180, 188, 198));
     cv_rect(6, ly + 19, 228, 1, RGB(44, 48, 56));
+
+    if (ui.page == PG_EQ)
+        draw_eq(by, bh, now, accent);
 
     /* 4 knob columns (K1..K4): FONT_T micro label + FONT_XS value + accent bar. */
     for (i = 0; i < 4; i++) {
@@ -1764,6 +1833,8 @@ int app_expect(const char *what, int *got)
     else if (!strcmp(what, "voc_play")) *got = (int)dsp.voc.play;
     else if (!strcmp(what, "voc_level")) *got = (int)(dsp.voc.level * 100.0f);
     else if (!strcmp(what, "voc"))    *got = (int)cur_m()->voc_mix;
+    else if (!strcmp(what, "eq_low")) *got = cur_eq()[0];
+    else if (!strcmp(what, "eq_high")) *got = cur_eq()[3];
     else if (!strcmp(what, "mic"))    *got = (int)mic_live;
     else if (!strcmp(what, "heads"))  *got = (int)mgfx.heads;
     else if (!strcmp(what, "bass"))   *got = (int)dsp.v[0].lag_note;

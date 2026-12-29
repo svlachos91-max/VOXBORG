@@ -60,6 +60,7 @@ typedef struct {
     int8_t voc_shift; /* -12..+12 semitones of the vocoder's formants */
     float voc_mix;    /* 0 = choir .. 1 = vocoder only */
     float voc_drive;  /* 0..2 */
+    int8_t voc_eq[VOC_EQS]; /* dB, -VOC_EQ_MAX..VOC_EQ_MAX */
     float voc_rate;   /* the talking robot's syllables a second */
 } cdsp_params_t;
 

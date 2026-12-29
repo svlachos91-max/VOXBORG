@@ -6,6 +6,8 @@
 
 #define VOC_BANDS 16u
 #define VOC_CHUNK 32u
+#define VOC_EQS 4u                   /* the equalizer's knobs */
+#define VOC_EQ_MAX 12                /* dB, up and down */
 #define VOC_FRAME (VOC_BANDS + 2u)   /* bytes of one recorded moment: the bands, the hiss, the level */
 enum { VOC_SRC_MIC = 0, VOC_SRC_ROBOT = 1, VOC_NSRC = 2 };
 
@@ -18,6 +20,8 @@ typedef struct {
     float env[VOC_BANDS];
     float tgt[VOC_BANDS];       /* the robot's */
     float tilt[VOC_BANDS];
+    float eq[VOC_BANDS], eq_to[VOC_BANDS];      /* the equalizer: each band's gain, and where it is going */
+    int8_t eq_db[VOC_EQS];
     int32_t shift;              /* semitones, of the filters in sy */
     float pre;                  /* pre-emphasis memory */
     float raw[VOC_BANDS];       /* the input's bands before the noise is taken out; env: after */
@@ -44,6 +48,10 @@ void voc_store(const voc_t *v, uint8_t *f);
 void voc_play(voc_t *v, const uint8_t *a, const uint8_t *b, float t);
 void voc_live(voc_t *v);
 void voc_set_shift(voc_t *v, int32_t semitones);
+/* Low, low mid, high mid, high, in dB: on the way out, so on a recorded voice too, which stays as it was said. */
+void voc_set_eq(voc_t *v, const int8_t db[VOC_EQS]);
+/* How loud band b sounds now, equalized: 0..1 over 60 dB, for a meter. */
+float voc_band_level(const voc_t *v, uint32_t b);
 /* n <= VOC_CHUNK samples: car the choir's raw tone, mod the speech or 0 (the robot then talks, rate syllables a
  * second); drive 0..2, 1 = as levelled. out: the vocoded tone, replaced. */
 void voc_process(voc_t *v, const float *car, const float *mod, float *out, uint32_t n, float drive, float rate);

@@ -98,6 +98,29 @@ wait 6000
 wavstop
 shot ch_level.png
 turn K3 -13
+# FX a third time: the equalizer, also on the recorded voice, with its meter
+tap FX
+wait 60
+expect page 10
+wait 700
+shot ch_eq_flat.png
+turn K1 -12
+turn K4 8
+wait 60
+expect eq_low -12
+expect eq_high 8
+wait 500
+shot ch_eq.png
+wav ch_eq.wav
+wait 6000
+wavstop
+tap FX
+wait 60
+expect page 4
+tap FX
+wait 60
+expect page 8
+shot ch_voc_hint.png
 key 7 down 90 40
 wait 100
 expect voc_play 0
@@ -111,6 +134,8 @@ wait 200
 reboot
 wait 850
 expect vrec >200
+expect eq_low -12
+expect eq_high 8
 tap PLAY
 wait 300
 expect voc_play 1

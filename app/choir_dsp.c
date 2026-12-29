@@ -231,6 +231,7 @@ void cdsp_default_params(cdsp_params_t *p)
     p->voc_mix = 0.0f;
     p->voc_drive = 1.0f;
     p->voc_rate = 3.0f;
+    p->voc_eq[0] = p->voc_eq[1] = p->voc_eq[2] = p->voc_eq[3] = 0;
 }
 
 void cdsp_panic(cdsp_t *d)
@@ -389,6 +390,11 @@ void cdsp_set_params(cdsp_t *d, const cdsp_params_t *p)
     d->p.voc_mix = fm_clampf(p->voc_mix, 0.0f, 1.0f);
     d->p.voc_drive = fm_clampf(p->voc_drive, 0.0f, 2.0f);
     d->p.voc_rate = fm_clampf(p->voc_rate, 0.5f, 16.0f);
+    {
+        uint32_t k;
+        for (k = 0u; k < VOC_EQS; k++)
+            d->p.voc_eq[k] = p->voc_eq[k] < -VOC_EQ_MAX ? -VOC_EQ_MAX : p->voc_eq[k] > VOC_EQ_MAX ? VOC_EQ_MAX : p->voc_eq[k];
+    }
     d->p.pitch_bend = fm_clampf(p->pitch_bend, -2.0f, 2.0f);
 }
 
@@ -529,6 +535,7 @@ static void control_step(cdsp_t *d, cdsp_vctrl_t vc[CDSP_VOICES])
     d->s_voc += (d->p.voc_mix - d->s_voc) * 0.05f;
     if (d->s_voc < 0.002f && d->p.voc_mix <= 0.0f) d->s_voc = 0.0f;
     voc_set_shift(&d->voc, d->p.voc_shift);
+    voc_set_eq(&d->voc, d->p.voc_eq);
 
     glide_c = d->p.glide_ms <= 2.0f ? 1.0f : ms_to_coeff_ctrl(d->p.glide_ms);
     atk_c = ms_to_coeff_samp(d->p.attack_ms);

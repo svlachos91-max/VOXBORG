@@ -7,6 +7,8 @@
 #define F_LO 130.0f
 #define F_RATIO 1.312f          /* 130 Hz .. 7.7 kHz in 16 bands */
 #define BAND_Q 2.7f             /* each of a band's two stages */
+#define MIC_GAIN 27.0f
+#define ROBOT_GAIN 11.5f
 #define HISS_BAND 11u           /* bands from here on are fed noise when the speech hisses */
 
 static uint32_t rnd(uint32_t *s)
@@ -46,6 +48,32 @@ void voc_set_shift(voc_t *v, int32_t st)
         coef(&v->sy[b], band_f(b) * r);
 }
 
+/* The four knobs sit on bands 1.5, 5.5, 9.5 and 13.5; between two of them the curve is a straight line in dB. */
+static float eq_gain(const int8_t db[VOC_EQS], uint32_t b)
+{
+    float x = fm_clampf(((float)b - 1.5f) * 0.25f, 0.0f, 3.0f), y;
+    uint32_t i = x >= 2.0f ? 2u : (uint32_t)x;
+    y = (float)db[i] + (float)(db[i + 1u] - db[i]) * (x - (float)i);
+    return fm_exp2f(y * (1.0f / 6.0206f));
+}
+
+void voc_set_eq(voc_t *v, const int8_t db[VOC_EQS])
+{
+    uint32_t b;
+    if (db[0] == v->eq_db[0] && db[1] == v->eq_db[1] && db[2] == v->eq_db[2] && db[3] == v->eq_db[3])
+        return;
+    for (b = 0u; b < VOC_EQS; b++)
+        v->eq_db[b] = db[b];
+    for (b = 0u; b < VOC_BANDS; b++)
+        v->eq_to[b] = eq_gain(db, b);
+}
+
+float voc_band_level(const voc_t *v, uint32_t b)
+{
+    float x = v->env[b] * v->tilt[b] * v->eq[b] * (v->from_mic ? 1.0f : ROBOT_GAIN / MIC_GAIN);
+    return x > 1e-6f ? fm_clampf((fm_log2f(x) + 13.0f) * (1.0f / 10.0f), 0.0f, 1.0f) : 0.0f;
+}
+
 void voc_init(voc_t *v)
 {
     uint32_t b, k;
@@ -57,10 +85,13 @@ void voc_init(voc_t *v)
             v->sa[b][k].s1 = v->sa[b][k].s2 = v->ss[b][k].s1 = v->ss[b][k].s2 = 0.0f;
         v->env[b] = v->tgt[b] = v->raw[b] = 0.0f;
         v->floor[b] = 0.002f;
+        v->eq[b] = v->eq_to[b] = 1.0f;
         /* A sawtooth falls 6 dB an octave: lift its bands back, so consonants cut through. */
         v->tilt[b] = 0.55f + f * (1.0f / 900.0f);
         if (v->tilt[b] > 4.2f) v->tilt[b] = 4.2f;
     }
+    for (k = 0u; k < VOC_EQS; k++)
+        v->eq_db[k] = 0;
     v->shift = 0;
     v->pre = v->rms = v->hiss = v->level = v->talk_ph = 0.0f;
     v->agc = 4.0f;
@@ -77,9 +108,6 @@ void voc_init(voc_t *v)
 
 /* Band levels are kept as 256 steps of a third of a decibel, 84 dB in all; 0 is silence. The robot's levels are
  * brought to the microphone's scale, so a recorded voice needs no note of where it came from. */
-#define MIC_GAIN 27.0f
-#define ROBOT_GAIN 11.5f
-
 void voc_store(const voc_t *v, uint8_t *f)
 {
     uint32_t b;
@@ -210,8 +238,11 @@ void voc_process(voc_t *v, const float *car, const float *mod, float *out, uint3
     for (b = 0u; b < VOC_BANDS; b++) {
         const voc_coef_t *sy = &v->sy[b];
         voc_st_t *q0 = &v->ss[b][0], *q1 = &v->ss[b][1];
-        float e = v->env[b], g = (mod || v->play ? MIC_GAIN : ROBOT_GAIN) * v->tilt[b];
+        float e = v->env[b], g;
         float nz = b >= HISS_BAND ? v->hiss : 0.0f, cz = 1.0f - 0.7f * nz;
+
+        v->eq[b] += (v->eq_to[b] - v->eq[b]) * 0.06f;       /* a turned knob glides: no steps in the sound */
+        g = (mod || v->play ? MIC_GAIN : ROBOT_GAIN) * v->tilt[b] * v->eq[b];
 
         if (mod) {
             const voc_coef_t *an = &v->an[b];

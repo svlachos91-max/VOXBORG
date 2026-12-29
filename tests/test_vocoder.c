@@ -12,6 +12,8 @@ static int fails;
 static void ok(int c, const char *what, float x) { printf("  %s %s (%.2f)\n", c ? "ok  " : "FAIL", what, (double)x); fails += !c; }
 
 /* 3 s over a sawtooth chord; play: the recorded voice, else live (mic: a made-up voice, or the robot). Returns dB. */
+static int8_t eq[VOC_EQS];
+static float band[VOC_BANDS];
 static float run(int play, int mic, float drive, float *peak)
 {
     static voc_t v;
@@ -19,6 +21,7 @@ static float run(int play, int mic, float drive, float *peak)
     double sq = 0.0;
     uint32_t b, i, k, n = 0u;
     voc_init(&v);
+    voc_set_eq(&v, eq);
     *peak = 0.0f;
     for (b = 0u; b < BLOCKS; b++) {
         float t = (float)b * (float)N / 44100.0f, say = 0.5f - 0.5f * cosf(t * 18.0f);
@@ -44,6 +47,8 @@ static float run(int play, int mic, float drive, float *peak)
                 if (fabsf(out[i]) > *peak) *peak = fabsf(out[i]);
             }
     }
+    for (b = 0u; b < VOC_BANDS; b++)
+        band[b] = 20.0f * log10f(v.eq[b]);
     return (float)(10.0 * log10(sq / (double)n + 1e-12));
 }
 
@@ -68,6 +73,25 @@ int main(void)
     ok(pk < 0.85f, "and still limited", pk);
     back = run(1, 1, 0.0f, &pk);
     ok(back < -80.0f, "LEVEL 0: silent", back);
+    {   /* the equalizer, on the recorded voice */
+        float flat = run(1, 1, 1.0f, &pk);
+        ok(flat == live, "flat: exactly the sound without it", flat - live);
+        eq[0] = -12; eq[3] = 6;
+        back = run(1, 1, 1.0f, &pk);
+        ok(back < flat - 1.0f, "less low: quieter", back - flat);
+        ok(fabsf(band[0] + 12.0f) < 0.1f && fabsf(band[15] - 6.0f) < 0.1f, "low -12 dB, high +6 dB", band[0]);
+        ok(fabsf(band[7]) < 0.1f && band[3] > -12.0f && band[3] < -2.0f, "a slope in between", band[3]);
+        eq[0] = eq[1] = eq[2] = eq[3] = 12;
+        back = run(1, 1, 2.0f, &pk);
+        ok(pk < 0.85f, "everything up: still limited", pk);
+        eq[0] = eq[1] = eq[2] = eq[3] = 0;
+        run(0, 1, 1.0f, &pk);
+        live = run(1, 1, 1.0f, &pk);
+        eq[0] = eq[1] = eq[2] = eq[3] = 9;
+        run(0, 1, 1.0f, &pk);           /* recorded with it on.. */
+        eq[0] = eq[1] = eq[2] = eq[3] = 0;
+        ok(fabsf(run(1, 1, 1.0f, &pk) - live) < 0.01f, "it is not in the recording", pk);
+    }
     printf(fails ? "vocoder: %d FAILED\n" : "vocoder: all ok\n", fails);
     return fails != 0;
 }
