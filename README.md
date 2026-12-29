@@ -2,7 +2,7 @@
 
 A singing and talking choir for the **M-VAVE FM-1**: men, women, children and robots. Play one key and four voices harmonize around it, record it as a loop, then make the choir speak with your own voice through a vocoder.
 
-![VOXBORG singing](docs/img/screen-singing.png)
+![VOXBORG singing](docs/img/screen-singing.png) ![The voice equalizer](docs/img/screen-eq.png)
 
 By Stéphane Vlachos (M00NΔ@RK). VOXBORG is a modified version of [CHOIR-1](https://github.com/crystalin/fm1choirs) ("David's choirs") by **Alan Sapede**, itself inspired by *Choir* by David Li. The harmonizer, the voices and the presets are his; the additions are listed below. Unofficial, free, without warranty.
 
