@@ -10,7 +10,7 @@ By Stéphane Vlachos (M00NΔ@RK). VOXBORG is a modified version of [CHOIR-1](htt
 
 ## What it adds to CHOIR-1
 
-- **Sequencer:** records what the four mouths sing (chords, velocity, pressure) and up to a minute of what the vocoder says, then loops it. Tempo, quantize that never changes the take, loop or one-shot, metronome with a one-bar count-in.
+- **Sequencer:** records what the four mouths sing (chords, velocity, pressure) and up to a minute of what the vocoder says, then loops it. While it plays, the vocoder's Mix, Level and Formant shift work on the recorded voice too. Tempo, quantize that never changes the take, loop or one-shot, metronome with a one-bar count-in.
 - **Who sings:** men, women and children in any mix of up to four mouths, with 1 to 4 singers behind each mouth.
 - **16-band vocoder:** the held chord, or the loop, speaks with your voice. Without an input, a talking robot takes over in time with the track.
 - **New heads:** men, women and children, or robots; the original floating lips are still there.
@@ -88,8 +88,8 @@ git clone --recursive https://github.com/svlachos91-max/VOXBORG.git && cd VOXBOR
 ./base/tools/setup_toolchain.sh --only jieli,ac79-sdk
 ./tests/run_unit.sh                    # unit tests
 ./tests/run_sim.sh                     # the whole app in the simulator (needs Pillow)
-./build.sh --no-ble --release 0.7.1    # app/build/voxborg-0.7.1.fwsc
-./build.sh --rfm1 --release 0.7.1      # app/build/voxborg-0.7.1.rfm1 (needs Emscripten)
+./build.sh --no-ble --release 0.7.2    # app/build/voxborg-0.7.2.fwsc
+./build.sh --rfm1 --release 0.7.2      # app/build/voxborg-0.7.2.rfm1 (needs Emscripten)
 ```
 
 `build.sh` applies `patches/fm1-base-voxborg.patch` to `base/` once: the microphone input for RemoteFM1. A new release on GitHub with a tag such as `v0.7.0` makes it build, test, sign and publish the release. Package identity: `FM-1_869` followed by the version (0.7.0 is `FM-1_869000700`).

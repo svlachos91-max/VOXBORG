@@ -30,6 +30,7 @@ typedef struct {
     float lim;                  /* output limiter's gain */
     float hiss;                 /* 0..1: how much of the input is s, sh, f.. */
     float level;                /* 0..1: how loud it speaks now (the mouths follow) */
+    float drive;                /* the last block's */
     float talk_ph;              /* the robot's syllable */
     uint32_t talk_n, rng;
     uint8_t from_mic;
@@ -37,11 +38,12 @@ typedef struct {
 } voc_t;
 
 void voc_init(voc_t *v);
-/* What it says now into 18 bytes, and back: between frames a and b (0 = silence), t 0..1. play off: voc_live. */
+/* What it says now into 18 bytes, without the drive (it is applied again on the way back, so a recorded voice can be
+ * turned up and down), and back: between frames a and b (0 = silence), t 0..1. play off: voc_live. */
 void voc_store(const voc_t *v, uint8_t *f);
 void voc_play(voc_t *v, const uint8_t *a, const uint8_t *b, float t);
 void voc_live(voc_t *v);
 void voc_set_shift(voc_t *v, int32_t semitones);
 /* n <= VOC_CHUNK samples: car the choir's raw tone, mod the speech or 0 (the robot then talks, rate syllables a
- * second); drive 0..2. out: the vocoded tone, replaced. */
+ * second); drive 0..2, 1 = as levelled. out: the vocoded tone, replaced. */
 void voc_process(voc_t *v, const float *car, const float *mod, float *out, uint32_t n, float drive, float rate);

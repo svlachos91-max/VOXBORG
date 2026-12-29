@@ -72,6 +72,7 @@ void voc_init(voc_t *v)
     v->talk_n = 0u;
     v->rng = 0x1234567u;
     v->play = 0u;
+    v->drive = 1.0f;
 }
 
 /* Band levels are kept as 256 steps of a third of a decibel, 84 dB in all; 0 is silence. The robot's levels are
@@ -82,13 +83,13 @@ void voc_init(voc_t *v)
 void voc_store(const voc_t *v, uint8_t *f)
 {
     uint32_t b;
-    float k = v->from_mic ? 1.0f : ROBOT_GAIN / MIC_GAIN;
+    const float u = 1.0f / fm_maxf(v->drive, 0.02f), k = (v->from_mic ? 1.0f : ROBOT_GAIN / MIC_GAIN) * u;
     for (b = 0u; b < VOC_BANDS; b++) {
         float c = v->env[b] > 1e-7f ? (fm_log2f(v->env[b] * k) + 13.0f) * 18.0f : 0.0f;
         f[b] = (uint8_t)fm_clampf(c, 0.0f, 255.0f);
     }
     f[VOC_BANDS] = (uint8_t)(fm_clampf(v->hiss, 0.0f, 1.0f) * 255.0f);
-    f[VOC_BANDS + 1u] = (uint8_t)(fm_clampf(v->level, 0.0f, 1.0f) * 255.0f);
+    f[VOC_BANDS + 1u] = (uint8_t)(fm_clampf(v->level * u, 0.0f, 1.0f) * 255.0f);
 }
 
 static float unlog(uint8_t c) { return c ? fm_exp2f((float)c * (1.0f / 18.0f) - 13.0f) : 0.0f; }
@@ -107,7 +108,7 @@ void voc_play(voc_t *v, const uint8_t *a, const uint8_t *b, float t)
     v->hiss = (x + (y - x) * t) * (1.0f / 255.0f);
     x = a ? (float)a[VOC_BANDS + 1u] : 0.0f;
     y = b ? (float)b[VOC_BANDS + 1u] : 0.0f;
-    v->level = (x + (y - x) * t) * (1.0f / 255.0f);
+    v->level = fm_minf((x + (y - x) * t) * (1.0f / 255.0f) * v->drive, 1.0f);
     v->play = 1u;
 }
 
@@ -154,7 +155,7 @@ static void robot(voc_t *v, uint32_t n, float rate)
         }
         v->tgt[b] = g * amp * 0.062f + (b >= HISS_BAND ? v->hiss * 0.045f : 0.0f);
     }
-    v->level += (amp - v->level) * 0.12f;
+    v->level += (fm_minf(amp * v->drive, 1.0f) - v->level) * 0.12f;
 }
 
 void voc_process(voc_t *v, const float *car, const float *mod, float *out, uint32_t n, float drive, float rate)
@@ -168,6 +169,7 @@ void voc_process(voc_t *v, const float *car, const float *mod, float *out, uint3
         out[i] = 0.0f;
         noise[i] = (float)((int32_t)(rnd(&v->rng) >> 8) - 8388608) * (0.55f / 8388608.0f);
     }
+    v->drive = drive;
     if (v->play)
         mod = 0;
     if (mod) {
@@ -230,7 +232,7 @@ void voc_process(voc_t *v, const float *car, const float *mod, float *out, uint3
             v->floor[b] += (r - v->floor[b]) * (r < v->floor[b] ? 0.02f : v->hold ? 0.00002f : 0.004f);
             if (b >= HISS_BAND) hi += e; else lo += e;
         } else {
-            float t = v->play ? v->tgt[b] : v->tgt[b] * drive, c = v->play ? 0.009f : 0.006f;
+            float t = v->tgt[b] * drive, c = v->play ? 0.009f : 0.006f;
             for (i = 0u; i < n; i++) {
                 e += (t - e) * c;
                 out[i] += bp(sy, q1, bp(sy, q0, car[i] * cz + noise[i] * nz)) * e * g;

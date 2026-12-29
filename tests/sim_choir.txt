@@ -80,6 +80,24 @@ expect voc_play 1
 wav ch_loop.wav
 wait 6000
 wavstop
+# LEVEL (K3) turns the recorded voice down, off and up while it plays
+turn K3 -6
+wait 200
+wav ch_low.wav
+wait 6000
+wavstop
+turn K3 -13
+wait 1500
+wav ch_off.wav
+wait 6000
+wavstop
+turn K3 25
+wait 200
+wav ch_high.wav
+wait 6000
+wavstop
+shot ch_level.png
+turn K3 -13
 key 7 down 90 40
 wait 100
 expect voc_play 0

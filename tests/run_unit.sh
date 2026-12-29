@@ -15,6 +15,10 @@ echo "=== choir_dsp ==="
 gcc $CFLAGS app/choir_dsp.c app/vocoder.c tests/test_dsp.c -lm -o tests/bin/test_dsp
 ./tests/bin/test_dsp
 
+echo "=== vocoder ==="
+gcc $CFLAGS app/vocoder.c tests/test_vocoder.c -lm -o tests/bin/test_vocoder
+./tests/bin/test_vocoder
+
 echo "=== mouth_gfx ==="
 gcc $CFLAGS app/mouth_gfx.c tests/test_mouth.c -lm -o tests/bin/test_mouth
 ./tests/bin/test_mouth
