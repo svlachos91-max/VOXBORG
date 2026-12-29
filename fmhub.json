@@ -11,6 +11,6 @@
   "play": "https://svlachos91-max.github.io/VOXBORG/play/",
   "image": "docs/img/screen-singing.png",
   "color": "#F8B294",
-  "sounds": "none",
+  "sounds": "own: the example track is my own voice, recorded through the vocoder",
   "verify": "hub-287dca55"
 }

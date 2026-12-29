@@ -458,6 +458,7 @@ static void publish_audio(void)
 }
 
 /* ------------------------------------------------------------------ track --- */
+static uint8_t demo_on;                 /* the track is the build's example */
 static void track_finish(int play, const char *why)
 {
     uint32_t f = plat_lock();
@@ -465,6 +466,7 @@ static void track_finish(int play, const char *why)
     if (!ok || vrec_peak < 24u)
         vrec_n = 0u;                    /* nobody spoke: the vocoder stays live over the loop */
     plat_unlock(f);
+    demo_on = 0u;
     seq_dirty = 1u;
     vrec_dirty = 1u;
     app_say(why ? why : play && ok ? "PLAY" : "RECORDED", !ok ? "EMPTY" : vrec_n ? "CHORDS + VOICE" : "CHORDS");
@@ -564,9 +566,51 @@ static void vrec_load(void)
 
 #include "chop.inc"
 
+/* An example track, when the build has one (app/demo_track.inc): there while nothing is recorded, never saved. */
+#if defined(__has_include)
+#if __has_include("demo_track.inc")
+#include "demo_track.inc"
+#define HAS_DEMO 1
+static int demo_get(uint32_t p, uint8_t *buf, uint32_t cap)
+{
+    uint32_t i;
+    if (p || sizeof DEMO_SEQ > cap) return -1;
+    for (i = 0u; i < sizeof DEMO_SEQ; i++) buf[i] = DEMO_SEQ[i];
+    return (int)sizeof DEMO_SEQ;
+}
+#endif
+#endif
+static int demo_load(void)
+{
+#ifdef HAS_DEMO
+    uint32_t i, f;
+    int ok;
+    if (seq.n || seq.state != SEQ_IDLE)
+        return 0;
+    vrec_n = 0u;
+    for (i = 0u; i < DEMO_FRAMES * VOC_FRAME; i++)
+        (&vrec[0][0])[i] = DEMO_VOICE[i];
+    f = plat_lock();
+    ok = seq_unpack(&seq, demo_get, seq_io);
+    if (ok) {
+        vrec_ft = DEMO_FT;
+        vrec_n = DEMO_FRAMES;
+    }
+    plat_unlock(f);
+    demo_on = ok ? 1u : 0u;
+    return ok;
+#else
+    return 0;
+#endif
+}
+
 static int track_save(void)
 {
     uint32_t p;
+    if (demo_on) {                      /* the example, changed: saved whole, as the player's own */
+        demo_on = 0u;
+        vrec_dirty = 1u;
+    }
     seq.gen++;
     for (p = 0u; p < seq_parts(&seq); p++) {
         uint32_t n = seq_pack(&seq, p, seq_io);
@@ -784,6 +828,7 @@ void app_init(void)
     (void)seq_unpack(&seq, track_get, seq_io);
     vrec_load();
     chop_load();
+    (void)demo_load();
     harm_init(&harm, 0x2026C401u);
     cdsp_init(&dsp, &dsp_pool, 0x2026C401u);
     mgfx_init(&mgfx);
@@ -1345,6 +1390,12 @@ static void input(void)
             ui.page = was == PG_TRACK || was == PG_CHOP ? PG_CHOP : PG_TRACK;
             if (was == PG_CHOP) {
                 if (!chop_next(chop.n ? chop.start + chop.n : 0u)) app_say("NO VOICE", "IN THE TRACK");
+#ifdef HAS_DEMO
+            } else if (ui.page == PG_CHOP && !chop.n && demo_on) {
+                chop_take(DEMO_CHOP_AT, DEMO_CHOP_N);
+                chop_mode(CHOP_ONCE);
+                dirty_audio = 1;
+#endif
             } else if (ui.page == PG_CHOP && !chop.n && chop_next(0u)) {
                 chop_mode(CHOP_HOLD);
                 dirty_audio = 1;
@@ -1395,6 +1446,7 @@ static void input(void)
             ui.rec_t = 0u;
             seq_clear(&seq);
             vrec_n = 0u;
+            demo_on = 0u;
             plat_unlock(f);
             seq_dirty = 1u;
             vrec_dirty = 1u;
@@ -1418,10 +1470,16 @@ static void input(void)
             uint32_t f;
             int ok;
             ui.play_t = 0u;
+            (void)demo_load();
+            if (demo_on && !cur_m()->voc_mix) {
+                cur_m()->voc_mix = 100u;        /* the example speaks */
+                look_heads();
+                dirty_audio = 1;
+            }
             f = plat_lock();
             ok = seq_play(&seq);
             plat_unlock(f);
-            app_say(ok ? "PLAY" : "NO TRACK", ok ? "" : "PRESS REC");
+            app_say(ok ? "PLAY" : "NO TRACK", ok ? demo_on ? "EXAMPLE" : "" : "PRESS REC");
         }
     }
 

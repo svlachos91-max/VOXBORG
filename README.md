@@ -80,6 +80,8 @@ A key played over the loop takes the four mouths; the loop sings on when you let
 | **Track** | `SEQ` | Tempo | Quantize | Loop | Click |
 | **Sample** | `SEQ` again | Start | Length | Off, once, hold, loop, reverse | Speed |
 
+**The example track:** while nothing is recorded, `PLAY` sings an example, and `SEQ` twice opens a sound from it to play on the keys. Your first take replaces it; delete your track and it is back.
+
 To play a sample: record a voice with the vocoder, press `SEQ` twice (no key held), then `SEQ` again for the next sound in the track, and play. `HOLD` stays on the vowel as long as the key; `SEL` (Poly) plays single notes instead of chords. K3 to `OFF` ends it.
 
 **MIDI in** (USB, TRS): notes, pitch bend, aftertouch, CC1 vowel, CC2/CC11 open, CC5 glide, CC64 hold, CC71 breath, CC91 reverb. **MIDI out** (USB): the notes you play. The loop is not sent as MIDI.
@@ -93,8 +95,8 @@ git clone --recursive https://github.com/svlachos91-max/VOXBORG.git && cd VOXBOR
 ./base/tools/setup_toolchain.sh --only jieli,ac79-sdk
 ./tests/run_unit.sh                    # unit tests
 ./tests/run_sim.sh                     # the whole app in the simulator (needs Pillow)
-./build.sh --no-ble --release 0.9.0    # app/build/voxborg-0.9.0.fwsc
-./build.sh --rfm1 --release 0.9.0      # app/build/voxborg-0.9.0.rfm1 (needs Emscripten)
+./build.sh --no-ble --release 0.9.1    # app/build/voxborg-0.9.1.fwsc
+./build.sh --rfm1 --release 0.9.1      # app/build/voxborg-0.9.1.rfm1 (needs Emscripten)
 ```
 
 `build.sh` applies `patches/fm1-base-voxborg.patch` to `base/` once: the microphone input for RemoteFM1. A new release on GitHub with a tag such as `v0.7.0` makes it build, test, sign and publish the release. Package identity: `FM-1_869` followed by the version (0.7.0 is `FM-1_869000700`).
